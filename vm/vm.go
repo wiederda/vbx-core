@@ -40,7 +40,15 @@ type VM struct {
 
 	// jit ist die optionale Übersetzung des Chunks in ausführbaren Speicher
 	// (nil = interpretiert). Die Semantik ist in beiden Fällen dieselbe.
-	jit *jit.Program
+	// Program ist unveränderlich; jitState hält den veränderlichen
+	// Ausführungszustand dieser VM (Slots, String-Arena).
+	jit      *jit.Program
+	jitState *jit.State
+
+	// execCtx ist der explizite Ausführungskontext dieser VM (z. B. die
+	// Web-Anfrage). Er wird an gescopte Builtins weitergereicht und ersetzt
+	// globale Kontextzustände wie web.Current().
+	execCtx any
 
 	stack      []value.Value
 	deprecated map[string]bool
@@ -87,25 +95,36 @@ func New() *VM {
 }
 
 // NewCaller erzeugt eine VM für einen parallelen Prozeduraufruf. Sie teilt
-// Programm, globale Umgebung, JIT und Ausgabe mit vm, besitzt aber einen
-// eigenen Ausführungsstapel. So kann VBXD mehrere Timer-Rückrufe gleichzeitig
-// in Flight halten, während der Aufrufer die eigentliche Ausführung
-// serialisiert (die VM selbst bleibt nicht nebenläufig sicher).
+// Programm, globale Umgebung, JIT-Programm und Ausgabe mit vm, besitzt aber
+// einen eigenen Ausführungsstapel und eigenen JIT-State. So kann VBXD mehrere
+// Timer-Rückrufe gleichzeitig in Flight halten, während der Aufrufer die
+// eigentliche Ausführung serialisiert (die VM selbst bleibt nicht nebenläufig
+// sicher).
 func (vm *VM) NewCaller() *VM {
 	if vm == nil {
 		return nil
 	}
 	return &VM{
-		Out:        vm.Out,
-		Env:        vm.Env,
-		jit:        vm.jit,
-		deprecated: vm.deprecated,
-		funcs:      vm.funcs,
-		subs:       vm.subs,
-		modules:    vm.modules,
-		chunk:      vm.chunk,
+		Out:         vm.Out,
+		Env:         vm.Env,
+		jit:         vm.jit,
+		execCtx:     vm.execCtx,
+		deprecated:  make(map[string]bool),
+		funcs:       vm.funcs,
+		subs:        vm.subs,
+		modules:     vm.modules,
+		chunk:       vm.chunk,
+		yield:       vm.yield,
+		builtinGate: vm.builtinGate,
 	}
 }
+
+// SetExecContext setzt den expliziten Ausführungskontext dieser VM.
+// Gescopte Builtins (stdlib.RegisterScoped) erhalten ihn bei jedem Aufruf.
+func (vm *VM) SetExecContext(ctx any) { vm.execCtx = ctx }
+
+// ExecContext liefert den zuletzt gesetzten Ausführungskontext.
+func (vm *VM) ExecContext() any { return vm.execCtx }
 
 // SetYield setzt den Hook, der während der Ausführung regelmäßig aufgerufen
 // wird (kooperative Unterbrechung). nil schaltet ihn ab.
@@ -122,9 +141,19 @@ func (vm *VM) push(v value.Value) { vm.stack = append(vm.stack, v) }
 // SetJIT aktiviert die Ausführung in ausführbarem Speicher (x86-64). nil
 // schaltet ab - die VM arbeitet dann interpretiert (identische Semantik).
 func (vm *VM) SetJIT(p *jit.Program) {
-	if p != nil {
-		vm.jit = p
+	vm.jit = p
+	vm.jitState = nil
+}
+
+// jitStateFor liefert den JIT-State dieser VM und legt ihn bei Bedarf an.
+func (vm *VM) jitStateFor() *jit.State {
+	if vm.jit == nil {
+		return nil
 	}
+	if vm.jitState == nil {
+		vm.jitState = vm.jit.NewState()
+	}
+	return vm.jitState
 }
 
 // entryTable liefert die JIT-Einstiege eines Code-Arrays, nil ohne JIT.
@@ -297,7 +326,7 @@ func (vm *VM) exec(c *bytecode.Chunk, code []bytecode.Instr, pos []bytecode.Pos,
 
 		if len(tab) > 0 && !skipEntry {
 			if e := tab[ip]; e != nil {
-				ip = int(e.Run(env, &vm.stack))
+				ip = int(e.RunState(vm.jitStateFor(), env, &vm.stack))
 				if vm.yield != nil {
 					vm.yield()
 				}
@@ -856,9 +885,11 @@ func (vm *VM) call(c *bytecode.Chunk, env *Environment, name string, args []valu
 			fmt.Fprintf(os.Stderr, "\033[33m[WARNUNG]\033[0m '%s' ist veraltet - benutze stattdessen %s\n", name, info.Deprecated)
 		}
 		if vm.builtinGate != nil {
-			return vm.builtinGate(name, info.Module, args, info.Fn)
+			return vm.builtinGate(name, info.Module, args, func(a []value.Value) value.Value {
+				return stdlib.Invoke(info, vm.execCtx, a)
+			})
 		}
-		return info.Fn(args)
+		return stdlib.Invoke(info, vm.execCtx, args)
 	}
 
 	if f, ok := vm.funcs[name]; ok {

@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"vbx-core/value"
@@ -21,6 +22,7 @@ type cacheEntry struct {
 }
 
 var (
+	dateCacheMu    sync.Mutex
 	dateCache      = make(map[string]*list.Element)
 	dateCacheList  = list.New()
 	dateCacheLimit = 100
@@ -66,6 +68,9 @@ var parseLayouts = []string{
 // ---------------- Parsing ----------------
 
 func parseDateSafe(s string) (time.Time, bool) {
+	dateCacheMu.Lock()
+	defer dateCacheMu.Unlock()
+
 	if el, ok := dateCache[s]; ok {
 		dateCacheList.MoveToBack(el)
 		return el.Value.(cacheEntry).val, true

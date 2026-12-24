@@ -15,6 +15,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 	valpkg "vbx-core/value"
@@ -151,9 +152,41 @@ func dbConvertToValue(raw any) valpkg.Value {
 	}
 }
 
-var connections = make(map[string]*sql.DB)
-var drivers = make(map[string]string)
+var (
+	dbAliasesMu = sync.Mutex{}
+	connections = make(map[string]*sql.DB)
+	drivers     = make(map[string]string)
+)
 var validNameMSSQL = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+
+func storeConn(alias string, db *sql.DB, driver string) {
+	dbAliasesMu.Lock()
+	defer dbAliasesMu.Unlock()
+	connections[alias] = db
+	drivers[alias] = driver
+}
+
+func lookupConn(alias string) (*sql.DB, string, bool) {
+	dbAliasesMu.Lock()
+	defer dbAliasesMu.Unlock()
+	db, ok := connections[alias]
+	if !ok {
+		return nil, "", false
+	}
+	return db, drivers[alias], true
+}
+
+func removeConn(alias string) (*sql.DB, bool) {
+	dbAliasesMu.Lock()
+	defer dbAliasesMu.Unlock()
+	db, ok := connections[alias]
+	if !ok {
+		return nil, false
+	}
+	delete(connections, alias)
+	delete(drivers, alias)
+	return db, true
+}
 
 // SQLRunner erlaubt es uns, Funktionen zu schreiben, die sowohl
 // mit einer DB-Verbindung als auch mit einer Transaktion arbeiten.
@@ -955,11 +988,11 @@ func finalizeBatch(lines []string) string {
 
 func getConn(alias string) (*sql.DB, string, error) {
 	alias = strings.ToLower(alias)
-	db, ok := connections[alias]
+	db, driver, ok := lookupConn(alias)
 	if !ok {
 		return nil, "", fmt.Errorf("verbindung '%s' nicht gefunden", alias)
 	}
-	return db, drivers[alias], nil
+	return db, driver, nil
 }
 
 func getTableExistsSQL(driver, tableName string) (string, []interface{}) {

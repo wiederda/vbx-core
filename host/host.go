@@ -47,6 +47,53 @@ func FormatDailyTime(hour, minute int) string {
 	return fmt.Sprintf("%02d:%02d", hour, minute)
 }
 
+// weekdayAliases ordnet deutsche und englische Wochentagsnamen sowie übliche
+// Abkürzungen den Nummern 1 (Montag) bis 7 (Sonntag) zu.
+var weekdayAliases = map[string]int{
+	"1": 1, "mo": 1, "montag": 1, "mon": 1, "monday": 1,
+	"2": 2, "di": 2, "dienstag": 2, "tue": 2, "tues": 2, "tuesday": 2,
+	"3": 3, "mi": 3, "mittwoch": 3, "wed": 3, "wednesday": 3,
+	"4": 4, "do": 4, "donnerstag": 4, "thu": 4, "thur": 4, "thurs": 4, "thursday": 4,
+	"5": 5, "fr": 5, "freitag": 5, "fri": 5, "friday": 5,
+	"6": 6, "sa": 6, "samstag": 6, "sat": 6, "saturday": 6,
+	"7": 7, "so": 7, "sonntag": 7, "sun": 7, "sunday": 7,
+}
+
+// ParseWeekday liest einen Wochentag. Erlaubt sind die Zahlen 1 bis 7
+// (1 = Montag, 7 = Sonntag) sowie deutsche und englische Wochentagsnamen
+// beziehungsweise übliche Abkürzungen, ohne Beachtung der Groß-/Kleinschreibung.
+func ParseWeekday(text string) (int, error) {
+	key := strings.ToLower(strings.TrimSpace(text))
+	key = strings.TrimSuffix(key, ".")
+	if day, ok := weekdayAliases[key]; ok {
+		return day, nil
+	}
+	return 0, fmt.Errorf("Wochentag %q: erwartet 1 bis 7 (1 = Montag, 7 = Sonntag) oder einen Wochentagsnamen", text)
+}
+
+// FormatWeekday liefert den deutschen Wochentagsnamen für 1 (Montag) bis
+// 7 (Sonntag).
+func FormatWeekday(weekday int) string {
+	switch weekday {
+	case 1:
+		return "Montag"
+	case 2:
+		return "Dienstag"
+	case 3:
+		return "Mittwoch"
+	case 4:
+		return "Donnerstag"
+	case 5:
+		return "Freitag"
+	case 6:
+		return "Samstag"
+	case 7:
+		return "Sonntag"
+	default:
+		return fmt.Sprintf("Wochentag %d", weekday)
+	}
+}
+
 // Level sind die Schweregrade der Protokollierung.
 type Level int
 
@@ -104,11 +151,24 @@ type Host interface {
 
 	// Timer
 	TimerStart(name string, interval time.Duration, oneShot bool) error
+	// TimerStartOnce startet einen Timer, der einmalig nach der angegebenen
+	// Verzögerung ausgelöst wird.
+	TimerStartOnce(name string, delay time.Duration) error
 	// TimerStartDaily startet einen Timer, der täglich zur angegebenen lokalen
 	// Uhrzeit ausgelöst wird.
 	TimerStartDaily(name string, hour, minute int) error
 	// TimerDaily liefert die Uhrzeit eines täglichen Timers.
 	TimerDaily(name string) (hour, minute int, err error)
+	// TimerStartWeekly startet einen Timer, der wöchentlich am angegebenen
+	// Wochentag (1 = Montag bis 7 = Sonntag) zur lokalen Uhrzeit ausgelöst wird.
+	TimerStartWeekly(name string, weekday, hour, minute int) error
+	// TimerStartMonthly startet einen Timer, der monatlich am angegebenen
+	// Monatstag (1 bis 31) zur lokalen Uhrzeit ausgelöst wird.
+	TimerStartMonthly(name string, day, hour, minute int) error
+	// TimerStartMonthlyWeekday startet einen Timer, der monatlich am n-ten
+	// Wochentag (n = 1 bis 5 oder -1 bis -5 für den n-ten von hinten) zur
+	// lokalen Uhrzeit ausgelöst wird.
+	TimerStartMonthlyWeekday(name string, nth, weekday, hour, minute int) error
 	TimerStop(name string) error
 	TimerStopAll() error
 	TimerRestart(name string) error

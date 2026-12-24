@@ -3,9 +3,9 @@
 // Codegenerator: erzeugt aus kompilierten Bytecode-Regionen x86-64-Maschinen-
 // code. Die Instruktionen schreiben nur Zeiger auf stabile, über das Programm
 // erreichbare Ziele - dadurch braucht der Code keine Write-Barrier. String-
-// Konstanten werden als Bytes hinter den Code gelegt und RIP-relativ
-// adressiert; native CONCAT-Ergebnisse kopieren in ein monotones String-Arena
-// im Programm. Nicht unterstützte Werte und Aufrufe deopten in die VM;
+// Konstanten liegen als Go-Heap-Strings im Programm und werden über die
+// Tabelle in ctx.strs geladen; native CONCAT-Ergebnisse kopieren in ein
+// monotones String-Arena im Programm. Nicht unterstützte Werte und Aufrufe deopten in die VM;
 // einfache numerische math.*-Aufrufe (Abs, Sign,
 // Sqrt, Min, Max, Mod, Clamp, Floor, Ceil, Trunc, Int, DegToRad, RadToDeg,
 // Percent, PercentOf, Round, RoundBank, Pi(), E(), IsArray, IsMap, IsString,
@@ -73,6 +73,7 @@ const (
 	ctxArena    = int32(offCtxArena)
 	ctxArenaCap = int32(offCtxArenaCap)
 	ctxArenaOff = int32(offCtxArenaOff)
+	ctxStrs     = int32(offCtxStrs)
 )
 
 // fSignMask dient dem negativen Vorzeichen: XOR mit dem oberen Bit kehrt das
@@ -130,7 +131,6 @@ func compile(p *Program, chunk *bytecode.Chunk) error {
 	}
 
 	a := newAsm()
-	strs := &strPool{labels: make(map[int32]int)}
 	var stubs []stubbed
 
 	for _, j := range jobs {
@@ -141,7 +141,6 @@ func compile(p *Program, chunk *bytecode.Chunk) error {
 			r:       j.r,
 			body:    make(map[int32]int, j.r.end-j.r.start),
 			slotIdx: make(map[slotDef]int, len(j.r.slots)),
-			strs:    strs,
 		}
 		for i, sd := range j.r.slots {
 			g.slotIdx[sd] = i
@@ -157,17 +156,19 @@ func compile(p *Program, chunk *bytecode.Chunk) error {
 			names[i] = sd.name
 			local[i] = sd.local
 		}
+		slotOff := p.slotTotal
+		p.slotTotal += len(j.r.slots)
 		for _, ip := range j.r.entries {
 			e := &Entry{
-				ip:     ip,
-				dEntry: j.ci.d[ip],
-				maxRel: j.r.maxRel,
-				names:  names,
-				local:  local,
-				slots:  make([]varSlot, len(j.r.slots)),
-				budget: p.budget,
-				arena:  p.arena,
-				code:   j.ci.code,
+				ip:      ip,
+				dEntry:  j.ci.d[ip],
+				maxRel:  j.r.maxRel,
+				names:   names,
+				local:   local,
+				prog:    p,
+				slotOff: slotOff,
+				budget:  p.budget,
+				code:    j.ci.code,
 			}
 			stub := a.label()
 			g.emitStub(e, stub)
@@ -176,14 +177,9 @@ func compile(p *Program, chunk *bytecode.Chunk) error {
 		g.emitBody()
 	}
 
-	// String-Konstanten als Bytes hinter den Code legen. Die Instruktionen
-	// adressieren sie RIP-relativ; dadurch bleibt der Block verschiebbar und
-	// braucht weder Relocations noch Go-Heap-Zeiger.
-	for _, idx := range strs.order {
-		a.mark(strs.labels[idx])
-		a.buf = append(a.buf, chunk.Consts[idx].Str...)
-	}
-
+	// String-Konstanten liegen als Go-Heap-Strings in Program.strs; der Code
+	// lädt ihre Datenzeiger über ctx.strs. Dadurch bleiben String-Werte auch
+	// nach dem Freigeben des ausführbaren Speichers gültige Go-Strings.
 	a.finish()
 	if len(a.buf) == 0 {
 		return errNoCode
@@ -219,25 +215,6 @@ type cg struct {
 	body    map[int32]int
 	epi     int
 	slotIdx map[slotDef]int
-	strs    *strPool
-}
-
-// strPool sammelt die im Maschinencode verwendeten String-Konstanten. Die
-// Reihenfolge ist die Reihenfolge des Auftretens im Code, damit der erzeugte
-// Block reproduzierbar bleibt.
-type strPool struct {
-	labels map[int32]int
-	order  []int32
-}
-
-func (sp *strPool) label(a *asm, idx int32) int {
-	if lbl, ok := sp.labels[idx]; ok {
-		return lbl
-	}
-	lbl := a.label()
-	sp.labels[idx] = lbl
-	sp.order = append(sp.order, idx)
-	return lbl
 }
 
 // ---------------------------------------------------------------- Hülfen
@@ -482,7 +459,12 @@ func (g *cg) emitOp(i int) {
 				}
 			case value.KindStr:
 				g.wKind(d, kStr)
-				g.a.leaRIP(rax, g.strs.label(g.a, in.A))
+				// String-Header (ptr, len) aus der Go-Heap-Tabelle des
+				// Programms laden; die Länge ist als Konstante bekannt.
+				g.a.movRM(rax, rbx, ctxStrs)
+				g.a.movRI(rdx, uint64(int64(in.A)*16))
+				g.a.addRR(rax, rdx)
+				g.a.movRM(rax, rax, 0)
 				g.wStrPtr(d, rax)
 				g.wStrLen(d, int32(len(cv.Str)))
 			default:

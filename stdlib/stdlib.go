@@ -17,6 +17,19 @@ type BuiltinInfo struct {
 	ParamCount   int
 	Deprecated   string
 	Category     string
+
+	// scoped erhält zusätzlich den Ausführungskontext der VM (z. B. die
+	// Web-Anfrage). Builtins ohne Kontextbedarf lassen es leer.
+	scoped func(any, []value.Value) value.Value
+}
+
+// Invoke ruft ein Builtin mit dem aktuellen Ausführungskontext auf. Gescopte
+// Builtins bekommen ctx gereicht; alle übrigen rufen Fn unverändert auf.
+func Invoke(info BuiltinInfo, ctx any, args []value.Value) value.Value {
+	if info.scoped != nil {
+		return info.scoped(ctx, args)
+	}
+	return info.Fn(args)
 }
 
 var builtins = make(map[string]BuiltinInfo)
@@ -35,6 +48,20 @@ func Generation() uint64 {
 // Register legt eine Funktion an. Mit Namespace lautet der Aufrufname
 // "namespace.name", ohne (leer) einfach "name".
 func Register(name, namespace, params, description string, fn func([]value.Value) value.Value) {
+	register(name, namespace, params, description, fn, nil)
+}
+
+// RegisterScoped legt eine Funktion an, die zusätzlich den Ausführungskontext
+// der VM erhält (vm.SetExecContext). Direkte Aufrufe über Fn laufen ohne
+// Kontext (ctx == nil), damit bestehende Nutzer und der Evaluator kompatibel
+// bleiben.
+func RegisterScoped(name, namespace, params, description string, fn func(any, []value.Value) value.Value) {
+	register(name, namespace, params, description, func(args []value.Value) value.Value {
+		return fn(nil, args)
+	}, fn)
+}
+
+func register(name, namespace, params, description string, fn func([]value.Value) value.Value, scoped func(any, []value.Value) value.Value) {
 	key := name
 	if namespace != "" && namespace != "global" {
 		if namespace == "const" || strings.Contains(name, ".") {
@@ -52,7 +79,7 @@ func Register(name, namespace, params, description string, fn func([]value.Value
 			paramCount = len(strings.Split(p, ","))
 		}
 	}
-	builtins[key] = BuiltinInfo{Fn: fn, Beschreibung: description, Params: params, Module: namespace, ParamCount: paramCount}
+	builtins[key] = BuiltinInfo{Fn: fn, scoped: scoped, Beschreibung: description, Params: params, Module: namespace, ParamCount: paramCount}
 	registryGen++ // Snapshots (Evaluator) müssen neu aufgebaut werden
 }
 

@@ -50,13 +50,13 @@ func firstEntry(p *Program, code []bytecode.Instr) *Entry {
 	return nil
 }
 
-func inArena(p *Program, s string) bool {
-	if p.arena == nil || len(p.arena.buf) == 0 {
+func inArena(st *State, s string) bool {
+	if st == nil || st.arena == nil || len(st.arena.buf) == 0 {
 		return false
 	}
-	base := uintptr(unsafe.Pointer(&p.arena.buf[0]))
+	base := uintptr(unsafe.Pointer(&st.arena.buf[0]))
 	ptr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
-	return ptr >= base && ptr+uintptr(len(s)) <= base+uintptr(len(p.arena.buf))
+	return ptr >= base && ptr+uintptr(len(s)) <= base+uintptr(len(st.arena.buf))
 }
 
 // TestStringKonkatNative: Zwei String-Operanden werden ohne VM-Aufruf im
@@ -78,7 +78,8 @@ func TestStringKonkatNative(t *testing.T) {
 		t.Fatal("Prepare lieferte kein Programm")
 	}
 	defer p.Close()
-	if p.arena == nil {
+	st := p.NewState()
+	if st.arena == nil {
 		t.Fatal("kein String-Arena angelegt")
 	}
 	e := firstEntry(p, chunk.Code)
@@ -87,18 +88,18 @@ func TestStringKonkatNative(t *testing.T) {
 	}
 
 	stk := make([]value.Value, 0, 8)
-	ip := e.Run(emptyEnv{}, &stk)
+	ip := e.RunState(st, emptyEnv{}, &stk)
 	if len(stk) != 1 {
 		t.Fatalf("Stacktiefe nach CONCAT: %d (erwartet 1)", len(stk))
 	}
 	if stk[0].Kind != value.KindStr || stk[0].Str != "xy" {
 		t.Fatalf("Ergebnis: %#v (erwartet Str \"xy\")", stk[0])
 	}
-	if !inArena(p, stk[0].Str) {
+	if !inArena(st, stk[0].Str) {
 		t.Error("Ergebnis zeigt nicht in das String-Arena")
 	}
-	if p.arena.off != 2 {
-		t.Errorf("Arena-Offset: %d (erwartet 2)", p.arena.off)
+	if st.arena.off != 2 {
+		t.Errorf("Arena-Offset: %d (erwartet 2)", st.arena.off)
 	}
 	if ip <= int32(ips[0]) {
 		t.Errorf("Resume-IP %d liegt nicht hinter CONCAT %d", ip, ips[0])
@@ -121,15 +122,16 @@ func TestStringKonkatArenaVoll(t *testing.T) {
 	}
 	defer p.Close()
 
-	full := p.arena.buf
-	p.arena.buf = full[:4] // 2 Bytes reichen für "ab", nicht mehr für "abcdefg"
+	st := p.NewState()
+	full := st.arena.buf
+	st.arena.buf = full[:4] // 2 Bytes reichen für "ab", nicht mehr für "abcdefg"
 	e := firstEntry(p, chunk.Code)
 	if e == nil {
 		t.Fatal("kein Einstieg gefunden")
 	}
 
 	stk := make([]value.Value, 0, 8)
-	ip := e.Run(emptyEnv{}, &stk)
+	ip := e.RunState(st, emptyEnv{}, &stk)
 	if ip != int32(ips[1]) {
 		t.Fatalf("Resume-IP: %d (erwartet CONCAT %d)", ip, ips[1])
 	}
@@ -139,21 +141,21 @@ func TestStringKonkatArenaVoll(t *testing.T) {
 	if stk[0].Kind != value.KindStr || stk[0].Str != "ab" {
 		t.Fatalf("linker Operand: %#v (erwartet \"ab\")", stk[0])
 	}
-	if !inArena(p, stk[0].Str) {
+	if !inArena(st, stk[0].Str) {
 		t.Error("bereits erzeugter String zeigt nicht in das Arena")
 	}
 	if stk[1].Kind != value.KindStr || stk[1].Str != "cdefg" {
 		t.Fatalf("rechter Operand: %#v (erwartet \"cdefg\")", stk[1])
 	}
-	if p.arena.off != 2 {
-		t.Errorf("Arena-Offset nach Deopt: %d (erwartet 2)", p.arena.off)
+	if st.arena.off != 2 {
+		t.Errorf("Arena-Offset nach Deopt: %d (erwartet 2)", st.arena.off)
 	}
 
 	// Mit vollem Arena läuft dieselbe Region vollständig nativ durch.
-	p.arena.buf = full
-	p.arena.off = 0
+	st.arena.buf = full
+	st.arena.off = 0
 	stk = make([]value.Value, 0, 8)
-	ip = e.Run(emptyEnv{}, &stk)
+	ip = e.RunState(st, emptyEnv{}, &stk)
 	if ip == int32(ips[1]) {
 		t.Fatal("CONCAT ist trotz ausreichendem Arena deoptet")
 	}
@@ -163,11 +165,11 @@ func TestStringKonkatArenaVoll(t *testing.T) {
 	if stk[0].Kind != value.KindStr || stk[0].Str != "abcdefg" {
 		t.Fatalf("Ergebnis: %#v (erwartet Str \"abcdefg\")", stk[0])
 	}
-	if !inArena(p, stk[0].Str) {
+	if !inArena(st, stk[0].Str) {
 		t.Error("Ergebnis zeigt nicht in das String-Arena")
 	}
-	if p.arena.off != 9 {
-		t.Errorf("Arena-Offset: %d (erwartet 9)", p.arena.off)
+	if st.arena.off != 9 {
+		t.Errorf("Arena-Offset: %d (erwartet 9)", st.arena.off)
 	}
 }
 
@@ -190,7 +192,8 @@ func TestStringKonkatInstall(t *testing.T) {
 		t.Fatalf("Install: %v", err)
 	}
 	defer q.Close()
-	if q.arena == nil {
+	st := q.NewState()
+	if st.arena == nil {
 		t.Fatal("Install hat kein String-Arena angelegt")
 	}
 	e := firstEntry(q, chunk.Code)
@@ -198,11 +201,11 @@ func TestStringKonkatInstall(t *testing.T) {
 		t.Fatal("kein Einstieg gefunden")
 	}
 	stk := make([]value.Value, 0, 8)
-	e.Run(emptyEnv{}, &stk)
+	e.RunState(st, emptyEnv{}, &stk)
 	if len(stk) != 1 || stk[0].Kind != value.KindStr || stk[0].Str != "ab" {
 		t.Fatalf("Ergebnis nach Install: %#v", stk)
 	}
-	if !inArena(q, stk[0].Str) {
+	if !inArena(st, stk[0].Str) {
 		t.Error("Ergebnis zeigt nicht in das String-Arena")
 	}
 }
@@ -226,8 +229,9 @@ func TestStringKonkatDeoptNichtString(t *testing.T) {
 	if e == nil {
 		t.Fatal("kein Einstieg gefunden")
 	}
+	st := p.NewState()
 	stk := make([]value.Value, 0, 8)
-	ip := e.Run(emptyEnv{}, &stk)
+	ip := e.RunState(st, emptyEnv{}, &stk)
 	if ip != int32(ips[0]) {
 		t.Fatalf("Resume-IP: %d (erwartet CONCAT %d)", ip, ips[0])
 	}
@@ -237,7 +241,7 @@ func TestStringKonkatDeoptNichtString(t *testing.T) {
 	if stk[0].Str != "x" || stk[1].Kind != value.KindNum || stk[1].Num != 1 {
 		t.Fatalf("Operanden verändert: %#v / %#v", stk[0], stk[1])
 	}
-	if p.arena.off != 0 {
-		t.Errorf("Arena wurde trotz Deopt belegt: %d", p.arena.off)
+	if st.arena.off != 0 {
+		t.Errorf("Arena wurde trotz Deopt belegt: %d", st.arena.off)
 	}
 }

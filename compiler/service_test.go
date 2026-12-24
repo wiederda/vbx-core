@@ -233,6 +233,206 @@ End Sub
 			wantErr:  true,
 			contains: "mehrfach gestartet",
 		},
+		{
+			name: "einmaliger Timer mit StartOnce und Stop",
+			src: `
+Sub OnStart()
+    timer.StartOnce("einmalig", 600000)
+End Sub
+Sub OnStop()
+    timer.Stop("einmalig")
+End Sub
+`,
+		},
+		{
+			name: "wöchentlicher Timer mit Wochentagsname",
+			src: `
+Sub OnStart()
+    timer.StartWeekly("woche", "Montag", "08:00")
+End Sub
+Sub OnStop()
+    timer.Stop("woche")
+End Sub
+`,
+		},
+		{
+			name: "wöchentlicher Timer mit Wochentagsnummer",
+			src: `
+Sub OnStart()
+    timer.StartWeekly("woche", 1, "08:00")
+End Sub
+Sub OnStop()
+    timer.Stop("woche")
+End Sub
+`,
+		},
+		{
+			name: "ungültiger Wochentag wird abgelehnt",
+			src: `
+Sub OnStart()
+    timer.StartWeekly("woche", 8, "08:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "Wochentag",
+		},
+		{
+			name: "ungültige Uhrzeit beim wöchentlichen Timer wird abgelehnt",
+			src: `
+Sub OnStart()
+    timer.StartWeekly("woche", "Montag", "25:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "außerhalb des gültigen Bereichs",
+		},
+		{
+			name: "dynamischer Wochentag wird abgelehnt",
+			src: `
+Dim tag = 1
+Sub OnStart()
+    timer.StartWeekly("woche", tag, "08:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "Literal",
+		},
+		{
+			name: "monatlicher Timer mit Monatstag",
+			src: `
+Sub OnStart()
+    timer.StartMonthly("monat", 1, "06:00")
+End Sub
+Sub OnStop()
+    timer.Stop("monat")
+End Sub
+`,
+		},
+		{
+			name: "ungültiger Monatstag wird abgelehnt",
+			src: `
+Sub OnStart()
+    timer.StartMonthly("monat", 32, "06:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "Monatstag",
+		},
+		{
+			name: "dynamischer Monatstag wird abgelehnt",
+			src: `
+Dim tag = 1
+Sub OnStart()
+    timer.StartMonthly("monat", tag, "06:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "Literal",
+		},
+		{
+			name: "monatlicher Wochentags-Timer mit erstem Sonntag",
+			src: `
+Sub OnStart()
+    timer.StartMonthlyWeekday("rechnung", 1, "Sunday", "08:00")
+End Sub
+Sub OnStop()
+    timer.Stop("rechnung")
+End Sub
+`,
+		},
+		{
+			name: "monatlicher Wochentags-Timer mit letztem Freitag",
+			src: `
+Sub OnStart()
+    timer.StartMonthlyWeekday("aufraeumen", -1, "Friday", "22:00")
+End Sub
+Sub OnStop()
+    timer.Stop("aufraeumen")
+End Sub
+`,
+		},
+		{
+			name: "ungültige Nummer beim monatlichen Wochentags-Timer wird abgelehnt",
+			src: `
+Sub OnStart()
+    timer.StartMonthlyWeekday("rechnung", 0, "Sunday", "08:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "Nummer des Wochentags im Monat",
+		},
+		{
+			name: "ungültiger Wochentag beim monatlichen Wochentags-Timer wird abgelehnt",
+			src: `
+Sub OnStart()
+    timer.StartMonthlyWeekday("rechnung", 1, "Funday", "08:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "Wochentag",
+		},
+		{
+			name: "ungültige Uhrzeit beim monatlichen Wochentags-Timer wird abgelehnt",
+			src: `
+Sub OnStart()
+    timer.StartMonthlyWeekday("rechnung", 1, "Sunday", "25:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "außerhalb des gültigen Bereichs",
+		},
+		{
+			name: "dynamische Nummer beim monatlichen Wochentags-Timer wird abgelehnt",
+			src: `
+Dim nummer = 1
+Sub OnStart()
+    timer.StartMonthlyWeekday("rechnung", nummer, "Sunday", "08:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "Literal",
+		},
+		{
+			name: "gleicher Name für einmaligen und wöchentlichen Timer wird abgelehnt",
+			src: `
+Sub OnStart()
+    timer.StartOnce("tick", 1000)
+    timer.StartWeekly("tick", "Montag", "08:00")
+End Sub
+Sub OnStop()
+    timer.StopAll()
+End Sub
+`,
+			wantErr:  true,
+			contains: "mehrfach gestartet",
+		},
 	}
 
 	for _, tc := range cases {

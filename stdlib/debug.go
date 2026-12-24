@@ -9,14 +9,19 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	valpkg "vbx-core/value"
 )
 
-var logFile *os.File
-var currentScriptName string = "unnamed_script"
-var scriptPath string
-var lastLogPath string
+var (
+	debugMu           sync.Mutex
+	logFile           *os.File
+	currentScriptName = "unnamed_script"
+	scriptPath        string
+	lastLogPath       string
+	globalTimerStart  = time.Now()
+)
 var lastSampleTime time.Time
 var lastThreadTime float64
 var lastThreadSample time.Time
@@ -34,9 +39,6 @@ func initDebugFunctions() {
 	}
 
 	ns := "debug."
-
-	// Globaler Zeitstempel (oder im Interpreter-Objekt)
-	var globalTimerStart = time.Now()
 
 	// In deiner Built-in-Initialisierung
 	Register(ns+"Assert", "debug", "condition, [msg]", "Prüft eine Bedingung und bricht bei 'False' mit Fehlermeldung ab.", func(args []valpkg.Value) valpkg.Value {
@@ -87,18 +89,23 @@ func initDebugFunctions() {
 
 	// Timer Start
 	Register(ns+"TimerStart", "debug", "", "Startet einen hochauflösenden Timer für Performance-Messungen.", func(args []valpkg.Value) valpkg.Value {
+		debugMu.Lock()
 		globalTimerStart = time.Now()
+		debugMu.Unlock()
 		return valpkg.Value{Kind: valpkg.KindBool, Bool: true} // Einfach True zurückgeben
 	})
 
 	// Timer MS
 	Register(ns+"TimerMs", "debug", "", "Gibt die verstrichene Zeit seit TimerStart in Millisekunden (mit Nachkommastellen) zurück.", func(args []valpkg.Value) valpkg.Value {
-		if globalTimerStart.IsZero() {
+		debugMu.Lock()
+		start := globalTimerStart
+		debugMu.Unlock()
+		if start.IsZero() {
 			return valpkg.Value{Kind: valpkg.KindNum, Num: 0}
 		}
 		// Wir nehmen Nanosekunden und teilen durch 1.000.000 für echte Komma-Millisekunden
 		// ODER wir geben direkt Mikrosekunden zurück.
-		ms := float64(time.Since(globalTimerStart).Nanoseconds()) / 1e6
+		ms := float64(time.Since(start).Nanoseconds()) / 1e6
 		return valpkg.Value{Kind: valpkg.KindNum, Num: ms}
 	})
 
@@ -107,6 +114,8 @@ func initDebugFunctions() {
 		now := time.Now()
 		total := processCPUTime()
 
+		debugMu.Lock()
+		defer debugMu.Unlock()
 		if lastCPUSample.IsZero() {
 			lastCPUTime, lastCPUSample = total, now
 			return valpkg.NumVal(0)
@@ -125,6 +134,8 @@ func initDebugFunctions() {
 		now := time.Now()
 		total := processCPUTime()
 
+		debugMu.Lock()
+		defer debugMu.Unlock()
 		if lastThreadSample.IsZero() {
 			lastThreadTime, lastThreadSample = total, now
 			return valpkg.NumVal(0)
@@ -159,6 +170,8 @@ func initDebugFunctions() {
 	})
 
 	Register(ns+"CloseLog", "debug", "", "Schließt die aktive Log-Datei und stellt die Ausgabe wieder auf die Konsole um.", func(args []valpkg.Value) valpkg.Value {
+		debugMu.Lock()
+		defer debugMu.Unlock()
 		if logFile != nil {
 			fmt.Fprintln(logFile, "--- LOG ENDE: "+time.Now().Format("15:04:05")+" ---")
 			logFile.Sync() // Erzwingt das Schreiben auf die Disk
@@ -177,6 +190,8 @@ func initDebugFunctions() {
 		timestamp := time.Now().Format("20060102_1504")
 
 		// Den Skriptnamen säubern (Dateiendung .vbs entfernen)
+		debugMu.Lock()
+		defer debugMu.Unlock()
 		scriptName := currentScriptName
 		if scriptName == "unnamed_script" {
 			scriptName = filepath.Base(activeScriptPath())
@@ -244,8 +259,10 @@ func initDebugFunctions() {
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
 
+		debugMu.Lock()
 		allocStartBytes = m.TotalAlloc
 		allocStartCount = m.Mallocs
+		debugMu.Unlock()
 
 		return valpkg.BoolVal(true)
 	})
@@ -254,14 +271,20 @@ func initDebugFunctions() {
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
 
-		return valpkg.NumVal(float64(m.TotalAlloc - allocStartBytes))
+		debugMu.Lock()
+		start := allocStartBytes
+		debugMu.Unlock()
+		return valpkg.NumVal(float64(m.TotalAlloc - start))
 	})
 
 	Register(ns+"AllocCount", "debug", "", "Gibt die seit AllocStart durchgeführten Heap-Allokationen zurück.", func(args []valpkg.Value) valpkg.Value {
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
 
-		return valpkg.NumVal(float64(m.Mallocs - allocStartCount))
+		debugMu.Lock()
+		start := allocStartCount
+		debugMu.Unlock()
+		return valpkg.NumVal(float64(m.Mallocs - start))
 	})
 
 }
@@ -316,9 +339,13 @@ func getCurrentCPU() int {
 type debugOutputWriter struct{ fallback io.Writer }
 
 func (w debugOutputWriter) Write(p []byte) (int, error) {
-	if logFile != nil {
-		return logFile.Write(p)
+	debugMu.Lock()
+	f := logFile
+	if f != nil {
+		defer debugMu.Unlock()
+		return f.Write(p)
 	}
+	debugMu.Unlock()
 	return w.fallback.Write(p)
 }
 
@@ -329,4 +356,8 @@ func OutputWriter(fallback io.Writer) io.Writer { return debugOutputWriter{fallb
 // ActiveLog liefert die aktuell offene Debug-Logdatei oder nil. Der
 // Evaluator schreibt Print-Ausgaben damit wie der Interpreter direkt und
 // mit Zeitstempel ins Log, die VM nutzt stattdessen OutputWriter.
-func ActiveLog() *os.File { return logFile }
+func ActiveLog() *os.File {
+	debugMu.Lock()
+	defer debugMu.Unlock()
+	return logFile
+}

@@ -71,8 +71,7 @@ func initDBFunctions() {
 		}
 
 		// In die globalen Maps speichern
-		connections[alias] = db
-		drivers[alias] = driver
+		storeConn(alias, db, driver)
 
 		return valpkg.BoolVal(true) // WICHTIG für deine VB-Abfrage!
 	})
@@ -422,11 +421,10 @@ func initDBFunctions() {
 			return valpkg.ErrorVal("db.Backup(alias, dbName, targetPath) benötigt 3 Argumente")
 		}
 
-		db, ok := connections[alias]
+		db, driver, ok := lookupConn(alias)
 		if !ok {
 			return valpkg.ErrorVal("Alias nicht gefunden")
 		}
-		driver := drivers[alias]
 
 		query, err := backupStatement(driver, dbName, targetPath)
 		if err != nil {
@@ -689,10 +687,8 @@ func initDBFunctions() {
 		}
 		alias := strings.ToLower(args[0].Str)
 
-		if db, ok := connections[alias]; ok {
+		if db, ok := removeConn(alias); ok {
 			db.Close()
-			delete(connections, alias)
-			delete(drivers, alias)
 			return valpkg.BoolVal(true)
 		}
 		return valpkg.BoolVal(false)

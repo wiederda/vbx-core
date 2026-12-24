@@ -12,13 +12,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"vbx-core/value"
 )
@@ -100,16 +101,76 @@ func shouldRetryStatus(code int) bool {
 	return code >= 500 || code == 429
 }
 
-var lastHttpStatus int = 0
+var lastHttpStatus atomic.Int64
 
-func tcpCheck(host, port string, timeout time.Duration) bool {
+func tcpCheck(execCtx any, host, port string, timeout time.Duration) bool {
 	addr := net.JoinHostPort(host, port)
+	if policy := networkPolicy(execCtx); policy != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		conn, err := policy.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
+	}
 	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		return false
 	}
 	conn.Close()
 	return true
+}
+
+// networkErrorText entfernt Zugangsdaten, Pfad und Query aus Fehlern des
+// HTTP-Clients. So gelangen keine vertraulichen Request-Daten in
+// Fehlermeldungen oder Protokolle.
+func networkErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		target := "<URL>"
+		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil && parsed.Scheme != "" && parsed.Host != "" {
+			target = parsed.Scheme + "://" + parsed.Host
+		}
+		inner := networkErrorText(urlErr.Err)
+		if inner == "" {
+			return urlErr.Op + " " + target
+		}
+		return urlErr.Op + " " + target + ": " + inner
+	}
+	return err.Error()
+}
+
+// normalizeDNSServer ergänzt den Standardport 53, wenn keiner angegeben ist.
+func normalizeDNSServer(raw string) string {
+	server := strings.TrimSpace(raw)
+	if server == "" {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(server); err == nil && host != "" && port != "" {
+		return net.JoinHostPort(host, port)
+	}
+	if ip := net.ParseIP(server); ip != nil {
+		return net.JoinHostPort(server, "53")
+	}
+	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+		return net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(server, "["), "]"), "53")
+	}
+	return net.JoinHostPort(server, "53")
+}
+
+func ipStringsToNetIPs(hosts []string) []net.IP {
+	out := make([]net.IP, 0, len(hosts))
+	for _, host := range hosts {
+		if ip := net.ParseIP(host); ip != nil {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 func initNetFunctions() {
@@ -125,7 +186,7 @@ func initNetFunctions() {
 	// [1, 4, "ip", 6, "ip", ...]
 	// [0] bei Fehler
 	// =============================
-	Register(ns+"ResolveAll", "net", "host", "Löst einen Hostnamen in alle verfügbaren IPv4/IPv6-Adressen auf.", func(args []value.Value) value.Value {
+	RegisterScoped(ns+"ResolveAll", "net", "host", "Löst einen Hostnamen in alle verfügbaren IPv4/IPv6-Adressen auf.", func(execCtx any, args []value.Value) value.Value {
 
 		if len(args) < 1 {
 			return value.Value{Kind: value.KindArr, Arr: []value.Value{value.NumVal(0)}}
@@ -139,6 +200,11 @@ func initNetFunctions() {
 		ips, err := net.LookupIP(host)
 		if err != nil || len(ips) == 0 {
 			return value.Value{Kind: value.KindArr, Arr: []value.Value{value.NumVal(0)}}
+		}
+		if policy := networkPolicy(execCtx); policy != nil {
+			if err := policy.ValidateResolvedIPs(ips); err != nil {
+				return value.Value{Kind: value.KindArr, Arr: []value.Value{value.NumVal(0)}}
+			}
 		}
 
 		var arr []value.Value
@@ -156,10 +222,10 @@ func initNetFunctions() {
 		return value.Value{Kind: value.KindArr, Arr: arr}
 	})
 
-	Register(ns+"Resolve", "net",
+	RegisterScoped(ns+"Resolve", "net",
 		"host,type[,dnsServer]",
 		"Löst einen Hostnamen in eine IPv4 oder IPv6 Adresse auf. Optional kann ein DNS-Server angegeben werden.",
-		func(args []value.Value) value.Value {
+		func(execCtx any, args []value.Value) value.Value {
 
 			if len(args) < 2 {
 				return value.ErrorVal("net.Resolve: mindestens 2 Argumente erforderlich (host, type)")
@@ -180,11 +246,15 @@ func initNetFunctions() {
 			// Optionaler DNS-Server
 			if len(args) >= 3 {
 				if dnsServer := strings.TrimSpace(value.ToString(args[2])); dnsServer != "" {
+					dnsAddr := normalizeDNSServer(dnsServer)
 					resolver = &net.Resolver{
 						PreferGo: true,
 						Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+							if policy := networkPolicy(execCtx); policy != nil {
+								return policy.DialContext(ctx, network, dnsAddr)
+							}
 							d := net.Dialer{Timeout: 5 * time.Second}
-							return d.DialContext(ctx, "udp", dnsServer+":53")
+							return d.DialContext(ctx, network, dnsAddr)
 						},
 					}
 				}
@@ -192,10 +262,16 @@ func initNetFunctions() {
 
 			ips, err := resolver.LookupIP(ctx, "ip", host)
 			if err != nil {
+				err = classifyNetworkError(execCtx, err)
 				return value.ErrorVal("net.Resolve: Auflösung fehlgeschlagen: " + err.Error())
 			}
 			if len(ips) == 0 {
 				return value.StrVal("")
+			}
+			if policy := networkPolicy(execCtx); policy != nil {
+				if err := policy.ValidateResolvedIPs(ips); err != nil {
+					return value.ErrorVal("net.Resolve: " + err.Error())
+				}
 			}
 
 			for _, ip := range ips {
@@ -222,7 +298,7 @@ func initNetFunctions() {
 	// =============================
 	// Connect(host, port)
 	// =============================
-	Register(ns+"Connect", "net", "host, port", "Prüft eine TCP-Verbindung zu einem Host und Port.", func(args []value.Value) value.Value {
+	RegisterScoped(ns+"Connect", "net", "host, port", "Prüft eine TCP-Verbindung zu einem Host und Port.", func(execCtx any, args []value.Value) value.Value {
 
 		if len(args) < 2 {
 			return value.BoolVal(false)
@@ -235,7 +311,7 @@ func initNetFunctions() {
 			return value.BoolVal(false)
 		}
 
-		if tcpCheck(host, port, 3*time.Second) {
+		if tcpCheck(execCtx, host, port, 3*time.Second) {
 			return value.BoolVal(true)
 		}
 		return value.BoolVal(false)
@@ -245,7 +321,7 @@ func initNetFunctions() {
 	// Ping(host, optional port)
 	// Default: 443
 	// =============================
-	Register(ns+"Ping", "net", "host, [port]", "Prüft die Erreichbarkeit eines Hosts (Default Port 443).", func(args []value.Value) value.Value {
+	RegisterScoped(ns+"Ping", "net", "host, [port]", "Prüft die Erreichbarkeit eines Hosts (Default Port 443).", func(execCtx any, args []value.Value) value.Value {
 
 		if len(args) < 1 {
 			return value.BoolVal(false)
@@ -261,13 +337,13 @@ func initNetFunctions() {
 			}
 		}
 
-		if tcpCheck(host, port, 2*time.Second) {
+		if tcpCheck(execCtx, host, port, 2*time.Second) {
 			return value.BoolVal(true)
 		}
 		return value.BoolVal(false)
 	})
 
-	Register(ns+"Available", "net", "url", "Prüft, ob eine URL erreichbar ist (HTTP 200-299).", func(args []value.Value) value.Value {
+	RegisterScoped(ns+"Available", "net", "url", "Prüft, ob eine URL erreichbar ist (HTTP 200-299).", func(execCtx any, args []value.Value) value.Value {
 		if len(args) < 1 {
 			return value.BoolVal(false)
 		}
@@ -275,9 +351,7 @@ func initNetFunctions() {
 		rawUrl := strings.TrimSpace(value.ToString(args[0]))
 
 		// Kleiner Timeout, damit das Script nicht hängt
-		client := &http.Client{
-			Timeout: 5 * time.Second,
-		}
+		client := newHTTPClient(execCtx, 5*time.Second)
 
 		// HEAD ist schneller als GET, da kein Body übertragen wird
 		resp, err := client.Head(rawUrl)
@@ -298,9 +372,9 @@ func initNetFunctions() {
 	// net.Get(url, [token], [retries], [baseDelayMs], [maxDelayMs])
 	// ------------------------------------------------------------
 
-	Register(ns+"Get", "net", "url, [token], [retries], [baseDelayMs], [maxDelayMs]",
+	RegisterScoped(ns+"Get", "net", "url, [token], [retries], [baseDelayMs], [maxDelayMs]",
 		"Führt eine GET-Anfrage aus (optional mit Auth-Präfix gl:, gh:, b:). Bei Netzwerkfehlern, 5xx oder 429 wird bis zu 'retries'-mal mit exponentiellem Backoff wiederholt. Gibt bei Erfolg den Body zurück, sonst ErrorVal.",
-		func(args []value.Value) value.Value {
+		func(execCtx any, args []value.Value) value.Value {
 			if len(args) < 1 {
 				return value.ErrorVal("net.Get: URL fehlt")
 			}
@@ -324,7 +398,7 @@ func initNetFunctions() {
 			}
 			baseDelayMs, maxDelayMs = retryDelays(baseDelayMs, maxDelayMs)
 
-			client := &http.Client{Timeout: 15 * time.Second}
+			client := newHTTPClient(execCtx, 15*time.Second)
 			delay := baseDelayMs
 
 			var lastErrMsg string
@@ -334,7 +408,7 @@ func initNetFunctions() {
 			for attempt := 0; attempt <= retries; attempt++ {
 				req, err := http.NewRequest("GET", u, nil)
 				if err != nil {
-					return value.ErrorVal("net.Get: ungültige Anfrage: " + err.Error())
+					return value.ErrorVal("net.Get: ungültige Anfrage: " + networkErrorText(err))
 				}
 				req.Header.Set("User-Agent", "VBX/1.0")
 				if token != "" {
@@ -343,25 +417,36 @@ func initNetFunctions() {
 
 				resp, err := client.Do(req)
 				if err != nil {
-					lastHttpStatus = 0
-					lastErrMsg = err.Error()
+					lastHttpStatus.Store(0)
+					lastErrMsg = networkErrorText(err)
 					lastStatusCode = 0
+					if !retryableNetworkError(execCtx, err) {
+						return value.ErrorVal("net.Get: " + lastErrMsg)
+					}
 				} else {
-					lastHttpStatus = resp.StatusCode
+					lastHttpStatus.Store(int64(resp.StatusCode))
 					lastStatusCode = resp.StatusCode
-					b, _ := io.ReadAll(resp.Body)
+					b, readErr := readResponseBody(execCtx, resp)
 					resp.Body.Close()
+					if readErr != nil {
+						lastHttpStatus.Store(0)
+						lastStatusCode = 0
+						lastErrMsg = networkErrorText(readErr)
+						if isResponseTooLargeError(readErr) || !retryableNetworkError(execCtx, readErr) {
+							return value.ErrorVal("net.Get: " + lastErrMsg)
+						}
+					} else {
+						if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+							return value.StrVal(string(b))
+						}
 
-					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-						return value.StrVal(string(b))
+						lastBody = b
+						if !shouldRetryStatus(resp.StatusCode) {
+							// Kein Retry-würdiger Status (z.B. 404, 401) -> sofort abbrechen
+							return value.ErrorVal(fmt.Sprintf("net.Get: HTTP %d: %s", resp.StatusCode, string(b)))
+						}
+						lastErrMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 					}
-
-					lastBody = b
-					if !shouldRetryStatus(resp.StatusCode) {
-						// Kein Retry-würdiger Status (z.B. 404, 401) -> sofort abbrechen
-						return value.ErrorVal(fmt.Sprintf("net.Get: HTTP %d: %s", resp.StatusCode, string(b)))
-					}
-					lastErrMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 				}
 
 				if attempt < retries {
@@ -392,9 +477,9 @@ func initNetFunctions() {
 	// ErrorVal-Semantik bei Fehlschlag.
 	// ------------------------------------------------------------
 
-	Register(ns+"PostFile", "net", "url, dateipfad, contentType, [token], [retries], [baseDelayMs], [maxDelayMs], [timeoutMs]",
+	RegisterScoped(ns+"PostFile", "net", "url, dateipfad, contentType, [token], [retries], [baseDelayMs], [maxDelayMs], [timeoutMs]",
 		"Sendet den Binärinhalt einer Datei per POST mit explizitem Content-Type (z.B. für Datei-Uploads wie GitHub-Release-Assets). Retry-Verhalten identisch zu net.Post. timeoutMs (Standard 15000) kann bei großen Dateien/langsamen Verbindungen erhöht werden.",
-		func(args []value.Value) value.Value {
+		func(execCtx any, args []value.Value) value.Value {
 			if len(args) < 3 {
 				return value.ErrorVal("net.PostFile: url, dateipfad und contentType benötigt")
 			}
@@ -440,7 +525,7 @@ func initNetFunctions() {
 				}
 			}
 
-			client := &http.Client{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+			client := newHTTPClient(execCtx, time.Duration(timeoutMs)*time.Millisecond)
 			delay := baseDelayMs
 
 			var lastErrMsg string
@@ -450,7 +535,7 @@ func initNetFunctions() {
 			for attempt := 0; attempt <= retries; attempt++ {
 				req, err := http.NewRequest("POST", u, bytes.NewReader(fileBytes))
 				if err != nil {
-					return value.ErrorVal("net.PostFile: ungültige Anfrage: " + err.Error())
+					return value.ErrorVal("net.PostFile: ungültige Anfrage: " + networkErrorText(err))
 				}
 				req.Header.Set("Content-Type", contentType)
 				req.Header.Set("User-Agent", "VBX/1.0")
@@ -461,24 +546,35 @@ func initNetFunctions() {
 
 				resp, err := client.Do(req)
 				if err != nil {
-					lastHttpStatus = 0
-					lastErrMsg = err.Error()
+					lastHttpStatus.Store(0)
+					lastErrMsg = networkErrorText(err)
 					lastStatusCode = 0
+					if !retryableNetworkError(execCtx, err) {
+						return value.ErrorVal("net.PostFile: " + lastErrMsg)
+					}
 				} else {
-					lastHttpStatus = resp.StatusCode
+					lastHttpStatus.Store(int64(resp.StatusCode))
 					lastStatusCode = resp.StatusCode
-					b, _ := io.ReadAll(resp.Body)
+					b, readErr := readResponseBody(execCtx, resp)
 					resp.Body.Close()
+					if readErr != nil {
+						lastHttpStatus.Store(0)
+						lastStatusCode = 0
+						lastErrMsg = networkErrorText(readErr)
+						if isResponseTooLargeError(readErr) || !retryableNetworkError(execCtx, readErr) {
+							return value.ErrorVal("net.PostFile: " + lastErrMsg)
+						}
+					} else {
+						if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+							return value.StrVal(string(b))
+						}
 
-					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-						return value.StrVal(string(b))
+						lastBody = b
+						if !shouldRetryStatus(resp.StatusCode) {
+							return value.ErrorVal(fmt.Sprintf("net.PostFile: HTTP %d: %s", resp.StatusCode, string(b)))
+						}
+						lastErrMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 					}
-
-					lastBody = b
-					if !shouldRetryStatus(resp.StatusCode) {
-						return value.ErrorVal(fmt.Sprintf("net.PostFile: HTTP %d: %s", resp.StatusCode, string(b)))
-					}
-					lastErrMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 				}
 
 				if attempt < retries {
@@ -500,9 +596,9 @@ func initNetFunctions() {
 	// net.Post(url, data, [token], [retries], [baseDelayMs], [maxDelayMs])
 	// ------------------------------------------------------------
 
-	Register(ns+"Post", "net", "url, data, [token], [retries], [baseDelayMs], [maxDelayMs]",
+	RegisterScoped(ns+"Post", "net", "url, data, [token], [retries], [baseDelayMs], [maxDelayMs]",
 		"POST-Anfrage mit Auto-JSON-Erkennung und optionaler Auth. Bei Netzwerkfehlern, 5xx oder 429 wird bis zu 'retries'-mal mit exponentiellem Backoff wiederholt. Gibt bei Erfolg den Body zurück, sonst ErrorVal.",
-		func(args []value.Value) value.Value {
+		func(execCtx any, args []value.Value) value.Value {
 			if len(args) < 2 {
 				return value.ErrorVal("net.Post: url und data benötigt")
 			}
@@ -533,7 +629,7 @@ func initNetFunctions() {
 				contentType = "application/json"
 			}
 
-			client := &http.Client{Timeout: 15 * time.Second}
+			client := newHTTPClient(execCtx, 15*time.Second)
 			delay := baseDelayMs
 
 			var lastErrMsg string
@@ -544,7 +640,7 @@ func initNetFunctions() {
 				// Neuer Reader pro Versuch nötig, da der Body pro Request konsumiert wird
 				req, err := http.NewRequest("POST", u, strings.NewReader(rawBody))
 				if err != nil {
-					return value.ErrorVal("net.Post: ungültige Anfrage: " + err.Error())
+					return value.ErrorVal("net.Post: ungültige Anfrage: " + networkErrorText(err))
 				}
 				req.Header.Set("Content-Type", contentType)
 				req.Header.Set("User-Agent", "VBX/1.0")
@@ -554,24 +650,35 @@ func initNetFunctions() {
 
 				resp, err := client.Do(req)
 				if err != nil {
-					lastHttpStatus = 0
-					lastErrMsg = err.Error()
+					lastHttpStatus.Store(0)
+					lastErrMsg = networkErrorText(err)
 					lastStatusCode = 0
+					if !retryableNetworkError(execCtx, err) {
+						return value.ErrorVal("net.Post: " + lastErrMsg)
+					}
 				} else {
-					lastHttpStatus = resp.StatusCode
+					lastHttpStatus.Store(int64(resp.StatusCode))
 					lastStatusCode = resp.StatusCode
-					b, _ := io.ReadAll(resp.Body)
+					b, readErr := readResponseBody(execCtx, resp)
 					resp.Body.Close()
+					if readErr != nil {
+						lastHttpStatus.Store(0)
+						lastStatusCode = 0
+						lastErrMsg = networkErrorText(readErr)
+						if isResponseTooLargeError(readErr) || !retryableNetworkError(execCtx, readErr) {
+							return value.ErrorVal("net.Post: " + lastErrMsg)
+						}
+					} else {
+						if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+							return value.StrVal(string(b))
+						}
 
-					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-						return value.StrVal(string(b))
+						lastBody = b
+						if !shouldRetryStatus(resp.StatusCode) {
+							return value.ErrorVal(fmt.Sprintf("net.Post: HTTP %d: %s", resp.StatusCode, string(b)))
+						}
+						lastErrMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 					}
-
-					lastBody = b
-					if !shouldRetryStatus(resp.StatusCode) {
-						return value.ErrorVal(fmt.Sprintf("net.Post: HTTP %d: %s", resp.StatusCode, string(b)))
-					}
-					lastErrMsg = fmt.Sprintf("HTTP %d", resp.StatusCode)
 				}
 
 				if attempt < retries {
@@ -589,10 +696,10 @@ func initNetFunctions() {
 			return value.ErrorVal(fmt.Sprintf("net.Post: nach %d Versuch(en) fehlgeschlagen: %s", retries+1, lastErrMsg))
 		})
 
-	Register(ns+"Status", "net", "Gibt den HTTP-Status der letzten Anfrage zurück oder prüft eine neue URL (HEAD-Request).", "If net.Status(\"https://google.de\") = 200 Then Print \"Online\"", func(args []value.Value) value.Value {
+	RegisterScoped(ns+"Status", "net", "Gibt den HTTP-Status der letzten Anfrage zurück oder prüft eine neue URL (HEAD-Request).", "If net.Status(\"https://google.de\") = 200 Then Print \"Online\"", func(execCtx any, args []value.Value) value.Value {
 		// 1. FALL: Passiv (keine Argumente) -> Letzten gespeicherten Status liefern
 		if len(args) == 0 {
-			return value.NumVal(float64(lastHttpStatus))
+			return value.NumVal(float64(lastHttpStatus.Load()))
 		}
 
 		// 2. FALL: Aktiv (URL übergeben) -> Server kurz anpingen (HEAD-Request)
@@ -602,7 +709,8 @@ func initNetFunctions() {
 		}
 
 		// HEAD ist schneller als GET, da nur der Header geladen wird, nicht der Inhalt
-		resp, err := http.Head(u)
+		client := newHTTPClient(execCtx, 0)
+		resp, err := client.Head(u)
 		if err != nil {
 			return value.NumVal(0) // Host nicht erreichbar
 		}
@@ -611,7 +719,7 @@ func initNetFunctions() {
 		return value.NumVal(float64(resp.StatusCode))
 	})
 
-	Register(ns+"PostForm", "net", "url, token, title, message [, link]", "Sendet eine JSON-POST-Anfrage (z.B. für Push-Dienste wie Gotify). Optional kann ein Link angehängt werden, der als Markdown-Link und als klickbare Notification-Aktion gesetzt wird.", func(args []value.Value) value.Value {
+	RegisterScoped(ns+"PostForm", "net", "url, token, title, message [, link]", "Sendet eine JSON-POST-Anfrage (z.B. für Push-Dienste wie Gotify). Optional kann ein Link angehängt werden, der als Markdown-Link und als klickbare Notification-Aktion gesetzt wird.", func(execCtx any, args []value.Value) value.Value {
 		if len(args) < 4 {
 			return value.ErrorVal("net.PostForm(url, token, title, message [, link]) benötigt mindestens 4 Argumente")
 		}
@@ -656,22 +764,28 @@ func initNetFunctions() {
 
 		req, err := http.NewRequest("POST", postURL, bytes.NewReader(jsonBody))
 		if err != nil {
-			return value.ErrorVal("Request-Erstellung fehlgeschlagen: " + err.Error())
+			return value.ErrorVal("Request-Erstellung fehlgeschlagen: " + networkErrorText(err))
 		}
 
 		req.Header.Set("Content-Type", "application/json")
 
-		client := &http.Client{Timeout: 10 * time.Second}
+		client := newHTTPClient(execCtx, 10*time.Second)
 		resp, err := client.Do(req)
 		if err != nil {
-			lastHttpStatus = 0
-			return value.ErrorVal("Netzwerkfehler: " + err.Error())
+			lastHttpStatus.Store(0)
+			return value.ErrorVal("Netzwerkfehler: " + networkErrorText(err))
 		}
-		defer resp.Body.Close()
+		body, readErr := readResponseBody(execCtx, resp)
+		resp.Body.Close()
+		if readErr != nil {
+			lastHttpStatus.Store(0)
+			if isResponseTooLargeError(readErr) {
+				return value.ErrorVal("net.PostForm: " + networkErrorText(readErr))
+			}
+			return value.ErrorVal("Netzwerkfehler: " + networkErrorText(readErr))
+		}
 
-		lastHttpStatus = resp.StatusCode
-
-		body, _ := io.ReadAll(resp.Body)
+		lastHttpStatus.Store(int64(resp.StatusCode))
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return value.ErrorVal(fmt.Sprintf("Status %d: %s", resp.StatusCode, string(body)))
@@ -680,7 +794,7 @@ func initNetFunctions() {
 		return value.StrVal(string(body))
 	})
 
-	Register(ns+"CanResolve", "net", "host, [dnsServer]", "Prüft, ob ein Host aufgelöst werden kann (optional über spez. DNS).", func(args []value.Value) value.Value {
+	RegisterScoped(ns+"CanResolve", "net", "host, [dnsServer]", "Prüft, ob ein Host aufgelöst werden kann (optional über spez. DNS).", func(execCtx any, args []value.Value) value.Value {
 		if len(args) < 1 {
 			return value.BoolVal(false)
 		}
@@ -700,16 +814,16 @@ func initNetFunctions() {
 
 		if len(args) > 1 && strings.TrimSpace(value.ToString(args[1])) != "" {
 			// Spezifischer DNS Server wurde angegeben
-			dnsServer := strings.TrimSpace(value.ToString(args[1]))
-			if !strings.Contains(dnsServer, ":") {
-				dnsServer += ":53"
-			}
+			dnsServer := normalizeDNSServer(value.ToString(args[1]))
 
 			resolver = &net.Resolver{
 				PreferGo: true,
 				Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+					if policy := networkPolicy(execCtx); policy != nil {
+						return policy.DialContext(ctx, network, dnsServer)
+					}
 					d := net.Dialer{Timeout: 2 * time.Second}
-					return d.DialContext(ctx, "udp", dnsServer)
+					return d.DialContext(ctx, network, dnsServer)
 				},
 			}
 		} else {
@@ -718,17 +832,25 @@ func initNetFunctions() {
 		}
 
 		// 3. Auflösung versuchen
-		_, err := resolver.LookupHost(context.Background(), host)
-		return value.BoolVal(err == nil)
+		hosts, err := resolver.LookupHost(context.Background(), host)
+		if err != nil {
+			return value.BoolVal(false)
+		}
+		if policy := networkPolicy(execCtx); policy != nil {
+			if err := policy.ValidateResolvedIPs(ipStringsToNetIPs(hosts)); err != nil {
+				return value.BoolVal(false)
+			}
+		}
+		return value.BoolVal(true)
 	})
 
 	// ------------------------------------------------------------
 	// net.Download(url, [path], [token], [retries], [baseDelayMs], [maxDelayMs])
 	// ------------------------------------------------------------
 
-	Register(ns+"Download", "net", "url, [path], [token], [retries], [baseDelayMs], [maxDelayMs]",
+	RegisterScoped(ns+"Download", "net", "url, [path], [token], [retries], [baseDelayMs], [maxDelayMs]",
 		"Lädt eine Datei herunter. Bei Netzwerkfehlern, 5xx oder 429 wird bis zu 'retries'-mal mit exponentiellem Backoff wiederholt. Gibt bei Erfolg den Zielpfad zurück, sonst ErrorVal.",
-		func(args []value.Value) value.Value {
+		func(execCtx any, args []value.Value) value.Value {
 			if len(args) < 1 {
 				return value.ErrorVal("net.Download: URL fehlt")
 			}
@@ -770,7 +892,7 @@ func initNetFunctions() {
 			}
 			baseDelayMs, maxDelayMs = retryDelays(baseDelayMs, maxDelayMs)
 
-			dlClient := &http.Client{Timeout: 0}
+			dlClient := newHTTPClient(execCtx, 0)
 			delay := baseDelayMs
 
 			var lastErrMsg string
@@ -778,7 +900,7 @@ func initNetFunctions() {
 			for attempt := 0; attempt <= retries; attempt++ {
 				req, err := http.NewRequest("GET", u, nil)
 				if err != nil {
-					return value.ErrorVal("net.Download: ungültige Anfrage: " + err.Error())
+					return value.ErrorVal("net.Download: ungültige Anfrage: " + networkErrorText(err))
 				}
 				req.Header.Set("User-Agent", "VBX/1.0")
 				if token != "" {
@@ -787,7 +909,10 @@ func initNetFunctions() {
 
 				resp, err := dlClient.Do(req)
 				if err != nil {
-					lastErrMsg = err.Error()
+					lastErrMsg = networkErrorText(err)
+					if !retryableNetworkError(execCtx, err) {
+						return value.ErrorVal("net.Download: " + lastErrMsg)
+					}
 				} else {
 					if resp.StatusCode == http.StatusOK {
 						file, ferr := os.Create(p)
@@ -795,22 +920,36 @@ func initNetFunctions() {
 							resp.Body.Close()
 							return value.ErrorVal("net.Download: " + ferr.Error())
 						}
-						_, cerr := io.Copy(file, resp.Body)
-						file.Close()
+						_, cerr := copyDownloadBody(execCtx, file, resp.Body)
+						fileErr := file.Close()
 						resp.Body.Close()
 
-						if cerr == nil {
+						if cerr != nil {
+							_ = os.Remove(p)
+							lastErrMsg = networkErrorText(cerr)
+							if isResponseTooLargeError(cerr) {
+								return value.ErrorVal("net.Download: " + lastErrMsg)
+							}
+						} else if fileErr != nil {
+							_ = os.Remove(p)
+							lastErrMsg = fileErr.Error()
+						} else {
 							return value.StrVal(p)
 						}
-						lastErrMsg = cerr.Error()
 					} else {
-						body, _ := io.ReadAll(resp.Body)
+						body, readErr := readResponseBody(execCtx, resp)
 						resp.Body.Close()
-
-						if !shouldRetryStatus(resp.StatusCode) {
-							return value.ErrorVal(fmt.Sprintf("net.Download: HTTP %d: %s", resp.StatusCode, string(body)))
+						if readErr != nil {
+							if isResponseTooLargeError(readErr) {
+								return value.ErrorVal("net.Download: " + networkErrorText(readErr))
+							}
+							lastErrMsg = networkErrorText(readErr)
+						} else {
+							if !shouldRetryStatus(resp.StatusCode) {
+								return value.ErrorVal(fmt.Sprintf("net.Download: HTTP %d: %s", resp.StatusCode, string(body)))
+							}
+							lastErrMsg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))
 						}
-						lastErrMsg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))
 					}
 				}
 
@@ -836,7 +975,7 @@ func initNetFunctions() {
 
 	Register(ns+"LastStatus", "net", "", "Gibt den HTTP-Statuscode der letzten Anfrage zurück.", func(args []value.Value) value.Value {
 		// Direkt als Zahl zurückgeben, nicht als formatierten String
-		return value.NumVal(float64(lastHttpStatus))
+		return value.NumVal(float64(lastHttpStatus.Load()))
 	})
 
 	// --- Eigene IP-Konfiguration ---
@@ -870,13 +1009,13 @@ func initNetFunctions() {
 		return value.Value{Kind: value.KindArr, Arr: arr}
 	})
 
-	Register(ns+"PublicIP", "net", "", "Ermittelt die externe IP-Adresse über globale Provider.", func(args []value.Value) value.Value {
-		return value.StrVal(PublicIP()) // Nutzt deine robuste Standalone-Funktion
+	RegisterScoped(ns+"PublicIP", "net", "", "Ermittelt die externe IP-Adresse über globale Provider.", func(execCtx any, args []value.Value) value.Value {
+		return value.StrVal(publicIP(execCtx)) // Nutzt deine robuste Standalone-Funktion
 	})
 
-	Register(ns+"WakeOnLan", "net", "mac, [broadcastIP], [port]",
+	RegisterScoped(ns+"WakeOnLan", "net", "mac, [broadcastIP], [port]",
 		"Sendet ein Wake-on-LAN Magic Packet per UDP-Broadcast. mac akzeptiert die Formate XX:XX:XX:XX:XX:XX, XX-XX-XX-XX-XX-XX oder ohne Trennzeichen.",
-		func(args []value.Value) value.Value {
+		func(execCtx any, args []value.Value) value.Value {
 			if len(args) < 1 {
 				return value.ErrorVal("net.WakeOnLan: MAC-Adresse fehlt")
 			}
@@ -908,11 +1047,17 @@ func initNetFunctions() {
 
 			magicPacket := wolCreateMagicPacket(macBytes)
 
-			addr := fmt.Sprintf("[%s]:%d", bcastIP, port)
-			if strings.Contains(bcastIP, ":") {
-				addr = fmt.Sprintf("%s:%d", bcastIP, port)
+			host := bcastIP
+			if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+				host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 			}
-			conn, err := net.Dial("udp", addr)
+			addr := net.JoinHostPort(host, strconv.Itoa(port))
+			var conn net.Conn
+			if policy := networkPolicy(execCtx); policy != nil {
+				conn, err = policy.DialContext(context.Background(), "udp", addr)
+			} else {
+				conn, err = net.Dial("udp", addr)
+			}
 			if err != nil {
 				return value.ErrorVal("net.WakeOnLan: Verbindung fehlgeschlagen: " + err.Error())
 			}
@@ -956,11 +1101,13 @@ func setAuthHeader(req *http.Request, auth string) {
 }
 
 func PublicIP() string {
+	return publicIP(nil)
+}
+
+func publicIP(execCtx any) string {
 	// Ein lokaler Client mit kurzem Timeout ist hier besser,
 	// damit das Skript nicht 30 Sekunden hängt, wenn das Internet weg ist.
-	localClient := &http.Client{
-		Timeout: 5 * time.Second,
-	}
+	localClient := newHTTPClient(execCtx, 5*time.Second)
 
 	providers := []string{
 		"https://api.ipify.org",
@@ -975,7 +1122,7 @@ func PublicIP() string {
 		}
 
 		// Body lesen
-		body, err := io.ReadAll(resp.Body)
+		body, err := readResponseBody(execCtx, resp)
 		resp.Body.Close() // Sofort schließen, kein defer in der Schleife!
 
 		if err == nil && len(body) > 0 {

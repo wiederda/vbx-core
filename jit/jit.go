@@ -36,6 +36,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"vbx-core/bytecode"
@@ -61,6 +62,7 @@ const (
 	offCtxArena    = unsafe.Offsetof(ctx{}.arena)
 	offCtxArenaCap = unsafe.Offsetof(ctx{}.arenaCap)
 	offCtxArenaOff = unsafe.Offsetof(ctx{}.arenaOff)
+	offCtxStrs     = unsafe.Offsetof(ctx{}.strs)
 )
 
 // ctx ist der Maschinen-Kontext, den der generierte Code in Register lädt.
@@ -73,6 +75,7 @@ type ctx struct {
 	arena    *byte          // +40 String-Arena für natives CONCAT
 	arenaCap int64          // +48 Kapazität des Arenas in Bytes
 	arenaOff int64          // +56 belegte Bytes (monoton wachsend)
+	strs     *string        // +64 Go-Heap-Tabelle der String-Konstanten (Index = Const-A)
 }
 
 // arenaBytes ist die Größe des monotonen String-Arenas für natives CONCAT.
@@ -117,25 +120,71 @@ type Env interface {
 
 // Entry ist ein Einstiegspunkt in eine generierte Region. Jeder ip, an dem
 // die Interpretation in den Maschinencode springen kann, hat ein Entry.
+// Nach Prepare/Install ist Entry unveränderlich und darf von mehreren
+// Ausführungen gleichzeitig verwendet werden; veränderlicher Zustand
+// (Slot-Auflösung, String-Arena) liegt im State.
 type Entry struct {
-	ip     int32            // Bytecode-IP des Einstiegs
-	dEntry int32            // statische Stack-Tiefe beim Einstieg (relativ zum Regionsanfang)
-	maxRel int32            // maximale Stack-Tiefe in der Region (relativ)
-	names  []string         // Variablennamen der Region (parallel zu slots)
-	local  []bool           // true: nur aktueller Scope (For-Variablen)
-	slots  []varSlot        // Auflösungspuffer (Ein-Thread-Nutzung, s. Package-Doku)
-	budget int64            // Safepoint-Budget (aus Prepare)
-	arena  *strArena        // gemeinsames String-Arena (nur bei CONCAT)
-	fv     []uintptr        // Funcval: hält den Codezeiger am Leben
-	fn     func(*ctx) int32 // generierte Funktion (funcval-Trick, nur amd64)
-	code   []bytecode.Instr // nur zur Lebensdauer/Diagnose
+	ip      int32            // Bytecode-IP des Einstiegs
+	dEntry  int32            // statische Stack-Tiefe beim Einstieg (relativ zum Regionsanfang)
+	maxRel  int32            // maximale Stack-Tiefe in der Region (relativ)
+	names   []string         // Variablennamen der Region (parallel zu slots)
+	local   []bool           // true: nur aktueller Scope (For-Variablen)
+	prog    *Program         // Programm, zu dem der Einstieg gehört
+	slotOff int              // Startindex der Region in State.slots
+	budget  int64            // Safepoint-Budget (aus Prepare)
+	fv      []uintptr        // Funcval: hält den Codezeiger am Leben
+	fn      func(*ctx) int32 // generierte Funktion (funcval-Trick, nur amd64)
+	code    []bytecode.Instr // nur zur Lebensdauer/Diagnose
 }
 
-// Run führt die Region aus und liefert den ip, an dem die Interpretation
-// weitermacht. Auflösung der Variablenzellen, Stack-Sicherung und der eigentliche
-// Aufruf passieren hier in Go - der Maschinencode selbst bleibt rein.
+// State hält den veränderlichen Ausführungszustand eines Programms für genau
+// eine Ausführung (eine VM/Goroutine). Program bleibt unveränderlich und darf
+// von mehreren States gleichzeitig verwendet werden.
+type State struct {
+	prog  *Program
+	slots []varSlot
+	arena *strArena // monotones String-Arena (nur bei CONCAT)
+}
+
+// NewState legt einen eigenen Ausführungszustand für p an.
+func (p *Program) NewState() *State {
+	st := &State{prog: p}
+	if p == nil {
+		return st
+	}
+	if p.slotTotal > 0 {
+		st.slots = make([]varSlot, p.slotTotal)
+	}
+	if p.hasConcat {
+		st.arena = newStrArena()
+	}
+	return st
+}
+
+// Run führt die Region mit einem frischen State aus. Für wiederholte
+// Ausführungen (VM) sollte RunState mit einem dauerhaften State verwendet
+// werden, damit das String-Arena erhalten bleibt.
 func (e *Entry) Run(env Env, stk *[]value.Value) int32 {
-	if len(e.local) != len(e.slots) || len(e.names) != len(e.slots) {
+	var p *Program
+	if e != nil {
+		p = e.prog
+	}
+	return e.RunState(p.NewState(), env, stk)
+}
+
+// RunState führt die Region mit dem übergebenen State aus und liefert den ip,
+// an dem die Interpretation weitermacht. Auflösung der Variablenzellen,
+// Stack-Sicherung und der eigentliche Aufruf passieren hier in Go - der
+// Maschinencode selbst bleibt rein.
+func (e *Entry) RunState(st *State, env Env, stk *[]value.Value) int32 {
+	if e == nil || e.prog == nil {
+		return 0
+	}
+	if st == nil || st.prog != e.prog || e.slotOff+len(e.names) > len(st.slots) {
+		st = e.prog.NewState()
+	}
+	slots := st.slots[e.slotOff : e.slotOff+len(e.names)]
+	if len(e.local) != len(slots) || len(e.names) != len(slots) {
 		// interner Fehler beim Bauen der Tabelle: lieber interpretieren
 		return e.ip
 	}
@@ -160,26 +209,26 @@ func (e *Entry) Run(env Env, stk *[]value.Value) int32 {
 	// Variablenzellen frisch auflösen (env kann sich zwischen zwei Fenstern
 	// geändert haben). Fehlschläge erzeugen keinen Abbruch - der Opcode
 	// sieht das Flag und deoptet.
-	for i := range e.slots {
+	for i := range slots {
 		var f uint64
 		if e.local[i] {
 			if ptr, found := env.LocalRef(e.names[i]); found {
 				f = flagFound
-				e.slots[i].ptr = ptr
+				slots[i].ptr = ptr
 			}
 		} else if ptr, found, isConst := env.VarRef(e.names[i]); found {
 			f = flagFound
 			if isConst {
 				f |= flagConst
 			}
-			e.slots[i].ptr = ptr
+			slots[i].ptr = ptr
 		}
-		e.slots[i].flags = f
+		slots[i].flags = f
 	}
 
 	var slotsPtr *varSlot
-	if len(e.slots) > 0 {
-		slotsPtr = &e.slots[0]
+	if len(slots) > 0 {
+		slotsPtr = &slots[0]
 	}
 	c := ctx{
 		stack:  stk,
@@ -187,17 +236,20 @@ func (e *Entry) Run(env Env, stk *[]value.Value) int32 {
 		budget: e.budget,
 		vars:   slotsPtr,
 	}
-	if e.arena != nil && len(e.arena.buf) > 0 {
-		c.arena = &e.arena.buf[0]
-		c.arenaCap = int64(len(e.arena.buf))
-		c.arenaOff = e.arena.off
+	if len(e.prog.strs) > 0 {
+		c.strs = &e.prog.strs[0]
+	}
+	if st.arena != nil && len(st.arena.buf) > 0 {
+		c.arena = &st.arena.buf[0]
+		c.arenaCap = int64(len(st.arena.buf))
+		c.arenaOff = st.arena.off
 	}
 	ip := e.fn(&c)
-	if e.arena != nil {
+	if st.arena != nil {
 		// Der Code schreibt den Arena-Offset nach jedem nativen CONCAT
 		// zurück; so gehen bereits erzeugte Strings auch bei einem späteren
 		// Deopt nicht verloren.
-		e.arena.off = c.arenaOff
+		st.arena.off = c.arenaOff
 	}
 
 	// Fensterende: exakte Tiefe zurückschreiben. Die Slot-Inhalte oberhalb
@@ -208,7 +260,7 @@ func (e *Entry) Run(env Env, stk *[]value.Value) int32 {
 }
 
 func init() {
-	if unsafe.Sizeof(ctx{}) != 64 {
+	if unsafe.Sizeof(ctx{}) != 72 {
 		panic("jit: unerwartetes ctx-Layout")
 	}
 	if unsafe.Sizeof(varSlot{}) != 16 {
@@ -220,12 +272,15 @@ func init() {
 }
 
 // Program ist die Kompilierung eines Chunks: alle Einstiege plus der
-// ausführbare Speicherblock. Es ist NICHT für den gleichzeitigen Gebrauch
-// aus mehreren Goroutines ausgelegt (die VM hat genau eine Ausführung).
+// ausführbare Speicherblock. Nach Prepare/Install ist es unveränderlich und
+// kann von mehreren Ausführungen gleichzeitig verwendet werden; jeder
+// Ausführung gehört ein eigener State (NewState).
 type Program struct {
 	tables       map[uintptr][]*Entry // pro Code-Array: ip -> Entry
 	mem          *execMem
-	arena        *strArena // monotones String-Arena (nur bei CONCAT)
+	hasConcat    bool     // Chunk enthält OpConcat (State braucht String-Arena)
+	slotTotal    int      // Gesamtzahl der Slot-Einträge aller Regionen
+	strs         []string // Go-Heap-Kopien der String-Konstanten (Index = Const-A)
 	budget       int64
 	Stats        Stats
 	cacheCode    []byte
@@ -267,6 +322,23 @@ const defaultBudget = 1000000 // Auf 1 Million erhöht, um JIT-Overhead zu reduz
 // Prepare übersetzt den Chunk in Maschinencode. Auf Plattformen ohne
 // Unterstützung (oder ohne kompilierbaren Code) liefert es nil zurück -
 // die VM arbeitet dann weiter interpretiert.
+// cloneConstStrings hält die String-Konstanten als Go-Heap-Strings. Der
+// Maschinencode lädt nur Zeiger aus dieser Tabelle; Strings, die in
+// Go-Strukturen (z. B. Sessions, HTTP-Transport) entkommen, bleiben so auch
+// nach dem Freigeben des ausführbaren Speichers gültige Go-Strings.
+func cloneConstStrings(c *bytecode.Chunk) []string {
+	if c == nil || len(c.Consts) == 0 {
+		return nil
+	}
+	strs := make([]string, len(c.Consts))
+	for i := range c.Consts {
+		if c.Consts[i].Kind == value.KindStr {
+			strs[i] = strings.Clone(c.Consts[i].Str)
+		}
+	}
+	return strs
+}
+
 func Prepare(c *bytecode.Chunk, budget int64) *Program {
 	if c == nil || len(c.Code) == 0 {
 		return nil
@@ -275,11 +347,10 @@ func Prepare(c *bytecode.Chunk, budget int64) *Program {
 		budget = defaultBudget
 	}
 	p := &Program{
-		tables: make(map[uintptr][]*Entry),
-		budget: budget,
-	}
-	if chunkHasConcat(c) {
-		p.arena = newStrArena()
+		tables:    make(map[uintptr][]*Entry),
+		hasConcat: chunkHasConcat(c),
+		strs:      cloneConstStrings(c),
+		budget:    budget,
 	}
 	if err := compile(p, c); err != nil {
 		return nil
@@ -405,10 +476,8 @@ func install(c *bytecode.Chunk, sp SavedProgram, budget int64) (*Program, error)
 		budget = defaultBudget
 	}
 	p := &Program{tables: make(map[uintptr][]*Entry), mem: mem, budget: budget, Stats: sp.Stats,
-		cacheCode: sp.Code, cacheEntries: sp.Entries}
-	if chunkHasConcat(c) {
-		p.arena = newStrArena()
-	}
+		cacheCode: sp.Code, cacheEntries: sp.Entries, hasConcat: chunkHasConcat(c),
+		strs: cloneConstStrings(c)}
 	for _, ca := range arrays {
 		if len(ca) > 0 {
 			p.tables[uintptr(unsafe.Pointer(&ca[0]))] = make([]*Entry, len(ca))
@@ -418,8 +487,9 @@ func install(c *bytecode.Chunk, sp SavedProgram, budget int64) (*Program, error)
 		ca := arrays[ce.ArrayIndex]
 		key := uintptr(unsafe.Pointer(&ca[0]))
 		e := &Entry{ip: ce.IP, dEntry: ce.DEntry, maxRel: ce.MaxRel,
-			names: ce.Names, local: ce.Local, slots: make([]varSlot, len(ce.Names)),
-			budget: budget, arena: p.arena, code: ca}
+			names: ce.Names, local: ce.Local, prog: p, slotOff: p.slotTotal,
+			budget: budget, code: ca}
+		p.slotTotal += len(ce.Names)
 		fv := []uintptr{mem.ptr + uintptr(ce.StubOffset)}
 		e.fv = fv
 		e.fn = *(*func(*ctx) int32)(unsafe.Pointer(&fv))

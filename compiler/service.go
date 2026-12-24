@@ -2,10 +2,12 @@ package compiler
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"vbx-core/ast"
 	"vbx-core/host"
+	"vbx-core/token"
 )
 
 // Timer-Prüfungen für Dienstprogramme (VBXD).
@@ -14,7 +16,9 @@ import (
 // Definitionen sollen deshalb bereits beim Bauen auffallen und nicht erst,
 // wenn der Dienst läuft. Geprüft werden:
 //
-//   - Jeder timer.Start- und timer.StartDaily-Aufruf besitzt einen Timer-Namen.
+//   - Jeder timer.Start-, timer.StartOnce-, timer.StartDaily-,
+//     timer.StartWeekly-, timer.StartMonthly- und timer.StartMonthlyWeekday-
+//     Aufruf besitzt einen Timer-Namen.
 //   - Timer-Namen sind innerhalb eines Dienstes eindeutig; Groß- und
 //     Kleinschreibung wird dabei nicht unterschieden.
 //   - Jeder in OnStart gestartete Timer wird in OnStop gestoppt.
@@ -22,7 +26,8 @@ import (
 //   - timer.StopAll() in OnStop gilt als vollständige Bereinigung.
 //   - Timer-Namen sind Zeichenketten-Literale. Dynamische Namen lassen sich
 //     nicht statisch prüfen und werden deshalb abgelehnt.
-//   - Die Uhrzeit von timer.StartDaily ist ein Literal im Format HH:MM.
+//   - Uhrzeiten der kalendergesteuerten Timer sind Literale im Format HH:MM;
+//     Wochentag und Monatstag sind Literale im gültigen Bereich.
 
 type timerScope uint8
 
@@ -155,17 +160,17 @@ func (v *timerValidator) timerName(loc ast.Loc, call string, args []ast.Expr) (s
 	return literal.Value, true
 }
 
-// checkDailyTime prüft die Uhrzeit eines täglichen Timers. Wie der Name muss
-// sie ein Literal sein, damit Tippfehler beim Bauen auffallen.
-func (v *timerValidator) checkDailyTime(loc ast.Loc, call string, args []ast.Expr) {
+// checkTimeArg prüft die Uhrzeit eines kalendergesteuerten Timers. Wie der
+// Name muss sie ein Literal sein, damit Tippfehler beim Bauen auffallen.
+func (v *timerValidator) checkTimeArg(loc ast.Loc, call string, args []ast.Expr, index int) {
 	if v.err != nil {
 		return
 	}
-	if len(args) < 2 {
+	if len(args) <= index {
 		v.err = timerError(loc, "%s: Uhrzeit fehlt (erwartet: \"HH:MM\").", call)
 		return
 	}
-	literal, ok := args[1].(*ast.StringNode)
+	literal, ok := args[index].(*ast.StringNode)
 	if !ok {
 		v.err = timerError(loc, "%s: Uhrzeit muss ein Zeichenketten-Literal im Format \"HH:MM\" sein.", call)
 		return
@@ -175,16 +180,118 @@ func (v *timerValidator) checkDailyTime(loc ast.Loc, call string, args []ast.Exp
 	}
 }
 
+// checkWeekdayArg prüft den Wochentag eines wöchentlichen Timers. Erlaubt sind
+// ein Zahlen-Literal von 1 (Montag) bis 7 (Sonntag) oder ein Wochentagsname.
+func (v *timerValidator) checkWeekdayArg(loc ast.Loc, call string, args []ast.Expr, index int) {
+	if v.err != nil {
+		return
+	}
+	if len(args) <= index {
+		v.err = timerError(loc, "%s: Wochentag fehlt (erwartet: 1-7 oder Wochentagsname).", call)
+		return
+	}
+	switch literal := args[index].(type) {
+	case *ast.NumberNode:
+		if literal.Value != math.Trunc(literal.Value) || literal.Value < 1 || literal.Value > 7 {
+			v.err = timerError(loc, "%s: Wochentag muss eine ganze Zahl von 1 (Montag) bis 7 (Sonntag) oder ein Wochentagsname sein.", call)
+		}
+	case *ast.StringNode:
+		if _, err := host.ParseWeekday(literal.Value); err != nil {
+			v.err = timerError(loc, "%s: %v.", call, err)
+		}
+	default:
+		v.err = timerError(loc, "%s: Wochentag muss ein Literal sein (1-7 oder Wochentagsname).", call)
+	}
+}
+
+// checkMonthDayArg prüft den Monatstag eines monatlichen Timers.
+func (v *timerValidator) checkMonthDayArg(loc ast.Loc, call string, args []ast.Expr, index int) {
+	if v.err != nil {
+		return
+	}
+	if len(args) <= index {
+		v.err = timerError(loc, "%s: Monatstag fehlt (erwartet: 1-31).", call)
+		return
+	}
+	literal, ok := args[index].(*ast.NumberNode)
+	if !ok {
+		v.err = timerError(loc, "%s: Monatstag muss ein Zahlen-Literal von 1 bis 31 sein.", call)
+		return
+	}
+	if literal.Value != math.Trunc(literal.Value) || literal.Value < 1 || literal.Value > 31 {
+		v.err = timerError(loc, "%s: Monatstag muss eine ganze Zahl von 1 bis 31 sein.", call)
+	}
+}
+
+// checkMonthlyWeekdayNthArg prüft die Nummer des Wochentags im Monat:
+// 1 bis 5 für den n-ten von vorn, -1 bis -5 für den n-ten von hinten.
+func (v *timerValidator) checkMonthlyWeekdayNthArg(loc ast.Loc, call string, args []ast.Expr, index int) {
+	if v.err != nil {
+		return
+	}
+	if len(args) <= index {
+		v.err = timerError(loc, "%s: Nummer des Wochentags im Monat fehlt (erwartet: 1-5 oder -1 bis -5).", call)
+		return
+	}
+	value, ok := monthlyWeekdayNthLiteral(args[index])
+	if !ok {
+		v.err = timerError(loc, "%s: Nummer des Wochentags im Monat muss ein Zahlen-Literal von 1 bis 5 oder -1 bis -5 sein.", call)
+		return
+	}
+	if value != math.Trunc(value) || value == 0 || value < -5 || value > 5 {
+		v.err = timerError(loc, "%s: Nummer des Wochentags im Monat muss eine ganze Zahl von 1 bis 5 oder -1 bis -5 sein.", call)
+	}
+}
+
+func monthlyWeekdayNthLiteral(expr ast.Expr) (float64, bool) {
+	switch literal := expr.(type) {
+	case *ast.NumberNode:
+		return literal.Value, true
+	case *ast.UnaryOpNode:
+		if literal.Op == token.MINUS {
+			if number, ok := literal.Right.(*ast.NumberNode); ok {
+				return -number.Value, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func (v *timerValidator) checkCall(loc ast.Loc, name string, args []ast.Expr, scope timerScope) {
 	switch {
-	case strings.EqualFold(name, "timer.Start"), strings.EqualFold(name, "timer.StartDaily"):
+	case strings.EqualFold(name, "timer.Start"), strings.EqualFold(name, "timer.StartOnce"):
 		timerName, ok := v.timerName(loc, name, args)
 		if ok {
 			v.addStart(loc, timerName, scope)
 		}
-		if strings.EqualFold(name, "timer.StartDaily") {
-			v.checkDailyTime(loc, name, args)
+	case strings.EqualFold(name, "timer.StartDaily"):
+		timerName, ok := v.timerName(loc, name, args)
+		if ok {
+			v.addStart(loc, timerName, scope)
 		}
+		v.checkTimeArg(loc, name, args, 1)
+	case strings.EqualFold(name, "timer.StartWeekly"):
+		timerName, ok := v.timerName(loc, name, args)
+		if ok {
+			v.addStart(loc, timerName, scope)
+		}
+		v.checkWeekdayArg(loc, name, args, 1)
+		v.checkTimeArg(loc, name, args, 2)
+	case strings.EqualFold(name, "timer.StartMonthly"):
+		timerName, ok := v.timerName(loc, name, args)
+		if ok {
+			v.addStart(loc, timerName, scope)
+		}
+		v.checkMonthDayArg(loc, name, args, 1)
+		v.checkTimeArg(loc, name, args, 2)
+	case strings.EqualFold(name, "timer.StartMonthlyWeekday"):
+		timerName, ok := v.timerName(loc, name, args)
+		if ok {
+			v.addStart(loc, timerName, scope)
+		}
+		v.checkMonthlyWeekdayNthArg(loc, name, args, 1)
+		v.checkWeekdayArg(loc, name, args, 2)
+		v.checkTimeArg(loc, name, args, 3)
 	case strings.EqualFold(name, "timer.Stop"):
 		timerName, ok := v.timerName(loc, name, args)
 		if ok {

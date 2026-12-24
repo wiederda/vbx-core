@@ -131,13 +131,10 @@ func (j *JsonEngine) Load(path string) valpkg.Value {
 func (j *JsonEngine) Save() valpkg.Value {
 	j.mu.RLock()
 	path := j.Path
-	j.mu.RUnlock()
-
 	if path == "" {
+		j.mu.RUnlock()
 		return valpkg.ErrorVal("no path set")
 	}
-
-	j.mu.RLock()
 	data, err := json.MarshalIndent(j.Data, "", "  ")
 	j.mu.RUnlock()
 
@@ -289,9 +286,8 @@ func initJSONFunctions() {
 		}
 
 		jsonEngine.mu.RLock()
+		defer jsonEngine.mu.RUnlock()
 		val, ok := getNested(jsonEngine.Data, splitPath(args[0].Str))
-		jsonEngine.mu.RUnlock()
-
 		if !ok {
 			return valpkg.Value{Kind: valpkg.KindArr}
 		}
@@ -356,9 +352,8 @@ func initJSONFunctions() {
 		}
 
 		jsonEngine.mu.RLock()
+		defer jsonEngine.mu.RUnlock()
 		val, ok := getNested(jsonEngine.Data, splitPath(args[0].Str))
-		jsonEngine.mu.RUnlock()
-
 		if !ok {
 			return valpkg.Value{Kind: valpkg.KindArr}
 		}
@@ -438,9 +433,8 @@ func initJSONFunctions() {
 		}
 
 		jsonEngine.mu.RLock()
+		defer jsonEngine.mu.RUnlock()
 		val, exists := getNested(jsonEngine.Data, splitPath(args[0].Str))
-		jsonEngine.mu.RUnlock()
-
 		if !exists {
 			return valpkg.Value{Kind: valpkg.KindArr}
 		}
