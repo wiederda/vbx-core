@@ -825,6 +825,39 @@ func initProcFunctions() {
 		return valpkg.Value{Kind: valpkg.KindArr, Arr: result}
 	})
 
+	Register(ns+"GetPidByArgs", "proc", "args...", "Gibt die eindeutige PID eines Prozesses mit exakt passender Argumentfolge zurück.", func(args []valpkg.Value) valpkg.Value {
+		if len(args) == 0 {
+			return valpkg.ErrorVal("Mindestens ein Kommandozeilenargument ist erforderlich")
+		}
+		target := make([]string, len(args))
+		for i, arg := range args {
+			if arg.Kind != valpkg.KindStr {
+				return valpkg.ErrorVal(fmt.Sprintf("Argument %d muss ein String sein", i+1))
+			}
+			target[i] = arg.Str
+		}
+
+		procs, err := process.Processes()
+		if err != nil {
+			return valpkg.ErrorVal("Prozesse konnten nicht gelesen werden: " + err.Error())
+		}
+		candidates := make([]pidArgsCandidate, 0)
+		for _, p := range procs {
+			cmdline, err := processArgs(p)
+			if err != nil {
+				continue
+			}
+			if containsStringSequence(cmdline, target) {
+				candidates = append(candidates, pidArgsCandidate{pid: p.Pid, args: cmdline})
+			}
+		}
+		pid, err := uniquePidForArgs(target, candidates)
+		if err != nil {
+			return valpkg.ErrorVal(err.Error())
+		}
+		return valpkg.NumVal(float64(pid))
+	})
+
 	Register(ns+"GetPidsByNameEx", "proc", "name", "Suche nach Name. Liefert Array von [PID, Path] Paaren.", func(args []valpkg.Value) valpkg.Value {
 		if len(args) < 1 {
 			return valpkg.Value{Kind: valpkg.KindArr, Arr: []valpkg.Value{}}
@@ -942,6 +975,49 @@ func initProcFunctions() {
 
 		return valpkg.NumVal(float64(uptimeSec))
 	})
+}
+
+type pidArgsCandidate struct {
+	pid  int32
+	args []string
+}
+
+func containsStringSequence(args, target []string) bool {
+	if len(target) == 0 || len(target) > len(args) {
+		return false
+	}
+	for start := 0; start <= len(args)-len(target); start++ {
+		match := true
+		for i := range target {
+			if args[start+i] != target[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func uniquePidForArgs(target []string, candidates []pidArgsCandidate) (int32, error) {
+	var match int32
+	count := 0
+	for _, candidate := range candidates {
+		if containsStringSequence(candidate.args, target) {
+			match = candidate.pid
+			count++
+		}
+	}
+	switch count {
+	case 0:
+		return 0, fmt.Errorf("Kein Prozess mit diesen Argumenten gefunden")
+	case 1:
+		return match, nil
+	default:
+		return 0, fmt.Errorf("Mehrere Prozesse mit diesen Argumenten gefunden")
+	}
 }
 
 // Hilfsfunktion: Prüft, ob ein Prozess geschützt ist

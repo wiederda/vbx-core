@@ -128,6 +128,41 @@ func initServiceFunctions() {
 		return valpkg.Value{Kind: valpkg.KindArr, Arr: resultValues}
 	})
 
+	Register(ns+"GetName", "service", "prefix, [server]", "Liefert den vollständigen Dienstnamen zum eindeutigen Präfix.", func(args []valpkg.Value) valpkg.Value {
+		prefix, server, err := serviceGetNameArgs(args)
+		if err != nil {
+			return valpkg.StrVal("error: " + err.Error())
+		}
+
+		m, err := connectMgr(server)
+		if err != nil {
+			return valpkg.StrVal("error: " + err.Error())
+		}
+		defer m.Disconnect()
+
+		names, err := m.ListServices()
+		if err != nil {
+			return valpkg.StrVal("error: " + err.Error())
+		}
+		name, err := serviceNameByPrefix(names, prefix)
+		if err != nil {
+			return valpkg.StrVal("error: " + err.Error())
+		}
+		return valpkg.StrVal(name)
+	})
+
+	Register(ns+"Pid", "service", "name, [server]", "Gibt die PID eines laufenden Dienstes direkt vom Windows Service Control Manager zurück; gestoppte Dienste liefern 0.", func(args []valpkg.Value) valpkg.Value {
+		name, server, err := servicePidArgs(args)
+		if err != nil {
+			return valpkg.StrVal("error: " + err.Error())
+		}
+		pid, err := serviceScmPid(name, server)
+		if err != nil {
+			return valpkg.StrVal("error: " + err.Error())
+		}
+		return valpkg.NumVal(float64(pid))
+	})
+
 	Register(ns+"Status", "service", "name, [server]", "Ruft den aktuellen Betriebsstatus eines Dienstes ab.", func(args []valpkg.Value) valpkg.Value {
 		if len(args) < 1 {
 			return valpkg.Value{Kind: valpkg.KindStr, Str: "Unknown"}
@@ -499,6 +534,84 @@ func initServiceFunctions() {
 		}
 		return valpkg.NumVal(1)
 	})
+}
+
+func serviceGetNameArgs(args []valpkg.Value) (prefix, server string, err error) {
+	if len(args) == 0 || args[0].Kind != valpkg.KindStr || args[0].Str == "" {
+		return "", "", fmt.Errorf("Dienstnamenpräfix fehlt")
+	}
+	prefix = args[0].Str
+	if len(args) > 1 {
+		if args[1].Kind != valpkg.KindStr {
+			return "", "", fmt.Errorf("Server muss ein String sein")
+		}
+		server = args[1].Str
+	}
+	return prefix, server, nil
+}
+
+func serviceNameByPrefix(names []string, prefix string) (string, error) {
+	if prefix == "" {
+		return "", fmt.Errorf("Dienstnamenpräfix fehlt")
+	}
+	lowerPrefix := strings.ToLower(prefix)
+	var match string
+	count := 0
+	for _, name := range names {
+		if strings.HasPrefix(strings.ToLower(name), lowerPrefix) {
+			match = name
+			count++
+		}
+	}
+	switch count {
+	case 0:
+		return "", fmt.Errorf("Kein Dienst mit Präfix %q gefunden", prefix)
+	case 1:
+		return match, nil
+	default:
+		return "", fmt.Errorf("Mehrere Dienste mit Präfix %q gefunden", prefix)
+	}
+}
+
+func servicePidArgs(args []valpkg.Value) (name, server string, err error) {
+	if len(args) == 0 || args[0].Kind != valpkg.KindStr || strings.TrimSpace(args[0].Str) == "" {
+		return "", "", fmt.Errorf("Dienstname fehlt")
+	}
+	name = args[0].Str
+	if len(args) > 1 {
+		if args[1].Kind != valpkg.KindStr {
+			return "", "", fmt.Errorf("Server muss ein String sein")
+		}
+		server = args[1].Str
+	}
+	return name, server, nil
+}
+
+// serviceScmPid liest die Prozess-ID direkt aus dem Service Control Manager.
+// Die PID wird ausschließlich aus dem Dienststatus (SC_STATUS_PROCESS_INFO)
+// übernommen und niemals über einen Prozessnamen gesucht. Für nicht laufende
+// Dienste liefert die Funktion 0.
+func serviceScmPid(name, server string) (uint32, error) {
+	m, err := connectMgr(server)
+	if err != nil {
+		return 0, err
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(name)
+	if err != nil {
+		return 0, err
+	}
+	defer s.Close()
+
+	status, err := s.Query()
+	if err != nil {
+		return 0, err
+	}
+	if status.State != svc.Running {
+		return 0, nil
+	}
+	return status.ProcessId, nil
 }
 
 func init() { initServiceFunctions() }
